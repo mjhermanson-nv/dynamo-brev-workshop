@@ -1,202 +1,283 @@
 #!/bin/bash
-set -e
+# =============================================================================
+# Dynamo on Brev - Idempotent Setup Script
+# Run as: ubuntu user (uses sudo where needed)
+#
+# Features:
+#   - Idempotent: checks before running, safe to re-run
+#   - Verbose: shows each command before execution
+#   - Validated: confirms expected results after each step
+# =============================================================================
 
-# Detect Brev user (handles ubuntu, nvidia, shadeform, etc.)
-detect_brev_user() {
-    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
-        echo "$SUDO_USER"
-        return
-    fi
-    for user_home in /home/*; do
-        username=$(basename "$user_home")
-        [ "$username" = "launchpad" ] && continue
-        if ls "$user_home"/.lifecycle-script-ls-*.log 2>/dev/null | grep -q . || \
-           [ -f "$user_home/.verb-setup.log" ] || \
-           { [ -L "$user_home/.cache" ] && [ "$(readlink "$user_home/.cache")" = "/ephemeral/cache" ]; }; then
-            echo "$username"
-            return
-        fi
-    done
-    [ -d "/home/nvidia" ] && echo "nvidia" && return
-    [ -d "/home/ubuntu" ] && echo "ubuntu" && return
-    echo "ubuntu"
+set -euo pipefail
+
+# --- Colors and helpers ------------------------------------------------------
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+RED='\033[0;31m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+step_num=0
+
+step() {
+    step_num=$((step_num + 1))
+    echo ""
+    echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo -e "${CYAN}  Step $step_num: $1${NC}"
+    echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 }
 
-if [ "$(id -u)" -eq 0 ] || [ "${USER:-}" = "root" ]; then
-    DETECTED_USER=$(detect_brev_user)
-    export USER="$DETECTED_USER"
-    export HOME="/home/$DETECTED_USER"
+run() {
+    echo -e "${YELLOW}  ▶ $*${NC}"
+    "$@"
+}
+
+skip() {
+    echo -e "${GREEN}  ✓ Already done: $1${NC}"
+}
+
+validate() {
+    echo -e "${YELLOW}  🔍 Validating: $1${NC}"
+    if eval "$2"; then
+        echo -e "${GREEN}  ✓ Validated${NC}"
+    else
+        echo -e "${RED}  ✗ Validation failed: $1${NC}"
+        exit 1
+    fi
+}
+
+# --- Environment variables ---------------------------------------------------
+export RELEASE_VERSION="${RELEASE_VERSION:-0.7.1}"
+export NAMESPACE="${NAMESPACE:-dynamo}"
+export CACHE_PATH="${CACHE_PATH:-/data/huggingface-cache}"
+
+# =============================================================================
+# Step 1: microk8s
+# =============================================================================
+step "Install microk8s"
+
+if snap list microk8s &>/dev/null; then
+    skip "microk8s is installed"
+else
+    run sudo snap install microk8s --classic
 fi
 
-echo "☸️  Setting up Kubernetes with Dynamo..."
-echo "User: $USER"
-
-# Install microk8s
-echo "Installing microk8s..."
-sudo snap install microk8s --classic
-
-# Add user to group
-sudo usermod -a -G microk8s $USER
-
-# Create .kube directory if it doesn't exist and fix permissions
-mkdir -p ~/.kube
-if [ "$(id -u)" -eq 0 ]; then
-    chown -R $USER:$USER ~/.kube
+if ! groups "$USER" | grep -q microk8s; then
+    run sudo usermod -a -G microk8s "$USER"
+else
+    skip "$USER is in microk8s group"
 fi
 
-# Wait for microk8s to be ready
-echo "Waiting for microk8s..."
+echo -e "${YELLOW}  ▶ sudo microk8s status --wait-ready${NC}"
+
+# Fix containerd config if Brev bootstrap corrupted it
+if grep -q 'disabled_plugins.*"cri"' /var/snap/microk8s/*/args/containerd.toml 2>/dev/null; then
+    echo -e "${YELLOW}  ⚠ Fixing corrupted containerd config (removing invalid 'cri' plugin entry)${NC}"
+    sudo sed -i '/disabled_plugins.*cri/d' /var/snap/microk8s/*/args/containerd.toml
+    sudo sed -i '/disabled_plugins.*cri/d' /var/snap/microk8s/*/args/containerd-template.toml 2>/dev/null || true
+    # Also fix /etc/containerd/config.toml if it has the same issue
+    if [ -f /etc/containerd/config.toml ] && grep -q 'disabled_plugins.*"cri"' /etc/containerd/config.toml; then
+        sudo bash -c 'echo "version = 2" > /etc/containerd/config.toml'
+    fi
+    sudo systemctl reset-failed snap.microk8s.daemon-containerd 2>/dev/null || true
+    sudo killall containerd-shim-runc-v2 2>/dev/null || true
+    sleep 2
+    sudo systemctl restart snap.microk8s.daemon-containerd
+    sleep 5
+fi
+
 sudo microk8s status --wait-ready
 
-# Enable essential addons
-echo "Enabling addons..."
-sudo microk8s enable dns
-sudo microk8s enable nvidia  # NVIDIA GPU operator (Brev has NVIDIA drivers)
-sudo microk8s enable dashboard  # Kubernetes Dashboard UI
+validate "microk8s is running" "sudo microk8s status | grep -q 'microk8s is running'"
 
-# Export kubeconfig so kubectl works without group membership
-echo "Configuring kubectl access..."
-sudo microk8s config > ~/.kube/config
-chmod 600 ~/.kube/config
+# =============================================================================
+# Step 2: microk8s addons (dns, nvidia — skip dashboard)
+# =============================================================================
+step "Enable microk8s addons (dns, nvidia)"
 
-# Fix ownership if running as root
-if [ "$(id -u)" -eq 0 ]; then
-    chown $USER:$USER ~/.kube/config
+if sudo microk8s status --addon dns 2>&1 | grep -q "enabled"; then
+    skip "dns addon enabled"
+else
+    run sudo microk8s enable dns
 fi
 
-# Add KUBECONFIG to shell configs if not already there
-for shell_config in ~/.bashrc ~/.zshrc; do
-    if [ -f "$shell_config" ] && ! grep -q "KUBECONFIG.*kube/config" "$shell_config"; then
-        echo "" >> "$shell_config"
-        echo "# Kubernetes config" >> "$shell_config"
-        echo "export KUBECONFIG=\$HOME/.kube/config" >> "$shell_config"
+if sudo microk8s status --addon nvidia 2>&1 | grep -q "enabled"; then
+    skip "nvidia addon enabled"
+else
+    run sudo microk8s enable nvidia
+fi
 
-        # Fix ownership if running as root
-        if [ "$(id -u)" -eq 0 ]; then
-            chown $USER:$USER "$shell_config"
-        fi
-    fi
-done
+validate "dns addon enabled" "sudo microk8s status --addon dns 2>&1 | grep -q 'enabled'"
+validate "nvidia addon enabled" "sudo microk8s status --addon nvidia 2>&1 | grep -q 'enabled'"
 
-# Export for current session
-export KUBECONFIG=$HOME/.kube/config
+# =============================================================================
+# Step 3: kubeconfig
+# =============================================================================
+step "Configure kubeconfig"
 
-# Set default NVIDIA Dynamo environment variables
-echo "Setting up Dynamo environment variables..."
-for shell_config in ~/.bashrc ~/.zshrc; do
-    if [ -f "$shell_config" ] && ! grep -q "DYNAMO" "$shell_config"; then
-        cat >> "$shell_config" <<'DYNAMO_ENV'
+mkdir -p ~/.kube
+
+if [ -f ~/.kube/config ]; then
+    skip "~/.kube/config exists"
+else
+    echo -e "${YELLOW}  ▶ sudo microk8s config > ~/.kube/config${NC}"
+    sudo microk8s config > ~/.kube/config
+    chmod 600 ~/.kube/config
+fi
+
+export KUBECONFIG="$HOME/.kube/config"
+
+if grep -q "KUBECONFIG.*kube/config" ~/.bashrc 2>/dev/null; then
+    skip "KUBECONFIG in .bashrc"
+else
+    run bash -c 'echo "export KUBECONFIG=\$HOME/.kube/config" >> ~/.bashrc'
+fi
+
+validate "kubeconfig is valid" "sudo microk8s kubectl cluster-info &>/dev/null"
+
+# =============================================================================
+# Step 4: Dynamo env vars in .bashrc
+# =============================================================================
+step "Set Dynamo environment variables"
+
+if grep -q "DYNAMO" ~/.bashrc 2>/dev/null; then
+    skip "Dynamo vars in .bashrc"
+else
+    run bash -c 'cat >> ~/.bashrc <<EOF
 
 # NVIDIA Dynamo configuration
 export RELEASE_VERSION="0.7.1"
 export NAMESPACE="dynamo"
 export CACHE_PATH="/data/huggingface-cache"
-DYNAMO_ENV
-        if [ "$(id -u)" -eq 0 ]; then
-            chown $USER:$USER "$shell_config"
-        fi
-    fi
-done
+EOF'
+fi
 
-# Export for current session
-export RELEASE_VERSION="0.7.1"
-export NAMESPACE="dynamo"
-export CACHE_PATH="/data/huggingface-cache"
+validate "RELEASE_VERSION is set" '[ -n "$RELEASE_VERSION" ]'
 
-# Create cache directory if it doesn't exist
-sudo mkdir -p /data/huggingface-cache
-sudo chmod 777 /data/huggingface-cache
+# =============================================================================
+# Step 5: Cache directory
+# =============================================================================
+step "Create cache directory"
 
-# Remove any existing snap alias (it requires group membership)
+if [ -d "$CACHE_PATH" ]; then
+    skip "$CACHE_PATH exists"
+else
+    run sudo mkdir -p "$CACHE_PATH"
+    run sudo chmod 777 "$CACHE_PATH"
+fi
+
+validate "cache dir writable" "[ -w $CACHE_PATH ]"
+
+# =============================================================================
+# Step 6: Standalone kubectl
+# =============================================================================
+step "Install standalone kubectl"
+
 sudo snap unalias kubectl 2>/dev/null || true
 
-# Install standalone kubectl (works without group membership!)
-echo "Installing standalone kubectl..."
-KUBECTL_VERSION=$(curl -fsSL https://dl.k8s.io/release/stable.txt | head -n 1 | tr -d '\r\n')
-if [ -z "$KUBECTL_VERSION" ] || ! echo "$KUBECTL_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-    echo "Unexpected kubectl version: $KUBECTL_VERSION" >&2
-    exit 1
+if [ -x /usr/local/bin/kubectl ]; then
+    skip "kubectl at /usr/local/bin/kubectl"
+else
+    KUBECTL_VERSION=$(curl -fsSL --connect-timeout 10 --max-time 30 https://dl.k8s.io/release/stable.txt 2>/dev/null | head -n 1 | tr -d '\r\n') || true
+    if [ -z "$KUBECTL_VERSION" ] || ! echo "$KUBECTL_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+        echo -e "${YELLOW}  ⚠ Could not determine kubectl version, falling back to symlink${NC}"
+        run sudo ln -sf /snap/microk8s/current/kubectl /usr/local/bin/kubectl
+    elif ! curl -fsSL --connect-timeout 10 --max-time 120 --retry 3 --retry-delay 5 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" -o /tmp/kubectl 2>/dev/null; then
+        echo -e "${YELLOW}  ⚠ Download failed, falling back to symlink${NC}"
+        run sudo ln -sf /snap/microk8s/current/kubectl /usr/local/bin/kubectl
+    else
+        run chmod +x /tmp/kubectl
+        run sudo mv /tmp/kubectl /usr/local/bin/kubectl
+    fi
 fi
-curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" -o /tmp/kubectl
-chmod +x /tmp/kubectl
-sudo mv /tmp/kubectl /usr/local/bin/kubectl
-echo "✓ kubectl installed to /usr/local/bin/kubectl"
 
-# Install standalone helm (works without group membership!)
-echo "Installing standalone helm..."
-curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
-echo "✓ helm installed to /usr/local/bin/helm"
+validate "kubectl works" "kubectl version --client &>/dev/null"
 
-# Install k9s for terminal UI
-echo "Installing k9s..."
-cd /tmp
-wget -q https://github.com/derailed/k9s/releases/latest/download/k9s_Linux_amd64.tar.gz -O /tmp/k9s_Linux_amd64.tar.gz
-tar -xzf /tmp/k9s_Linux_amd64.tar.gz -C /tmp
-sudo chmod +x /tmp/k9s
-sudo mv /tmp/k9s /usr/local/bin/
-rm -f /tmp/k9s_Linux_amd64.tar.gz /tmp/LICENSE /tmp/README.md 2>/dev/null || true
-cd - > /dev/null
+# =============================================================================
+# Step 7: Standalone helm
+# =============================================================================
+step "Install standalone helm"
 
-# Install uv (fast Python package installer)
-echo "Installing uv..."
-curl -LsSf https://astral.sh/uv/install.sh | sh
-# Add to PATH for current session
-export PATH="$HOME/.cargo/bin:$PATH"
-echo "✓ uv installed to ~/.cargo/bin/uv"
-
-# Install local-path-provisioner for PersistentVolumeClaims
-echo "Installing local-path storage provisioner..."
-kubectl apply -f https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.24/deploy/local-path-storage.yaml
-
-# Wait for provisioner to be ready
-echo "Waiting for storage provisioner..."
-kubectl wait --for=condition=available --timeout=60s deployment/local-path-provisioner -n local-path-storage
-
-# Set as default storage class
-kubectl patch storageclass local-path -p '{"metadata": {"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
-echo "✓ Storage provisioner installed and set as default"
-
-# Wait for Kubernetes Dashboard and save token
-echo "Waiting for Kubernetes Dashboard..."
-kubectl wait --for=condition=available --timeout=120s deployment/kubernetes-dashboard -n kube-system
-
-# Expose dashboard as NodePort
-kubectl patch svc kubernetes-dashboard -n kube-system -p '{"spec":{"type":"NodePort","ports":[{"port":443,"targetPort":8443,"nodePort":30443}]}}'
-
-DASHBOARD_TOKEN=$(kubectl describe secret -n kube-system microk8s-dashboard-token | grep "token:" | awk '{print $2}')
-echo "$DASHBOARD_TOKEN" > ~/.kube/dashboard-token
-chmod 600 ~/.kube/dashboard-token
-if [ "$(id -u)" -eq 0 ]; then
-    chown $USER:$USER ~/.kube/dashboard-token
+if command -v helm &>/dev/null; then
+    skip "helm is installed"
+else
+    echo -e "${YELLOW}  ▶ curl ... | bash (helm installer)${NC}"
+    curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
 fi
-echo "✓ Kubernetes Dashboard ready on NodePort 30443"
 
-# Install monitoring stack (Prometheus + Grafana)
-echo ""
-echo "Installing monitoring stack (Prometheus + Grafana)..."
+validate "helm works" "helm version --short &>/dev/null"
 
+# =============================================================================
+# Step 8: k9s
+# =============================================================================
+step "Install k9s (optional)"
+
+if command -v k9s &>/dev/null; then
+    skip "k9s is installed"
+else
+    if wget -q --timeout=15 https://github.com/derailed/k9s/releases/latest/download/k9s_Linux_amd64.tar.gz -O /tmp/k9s_Linux_amd64.tar.gz 2>/dev/null; then
+        tar -xzf /tmp/k9s_Linux_amd64.tar.gz -C /tmp
+        sudo chmod +x /tmp/k9s
+        sudo mv /tmp/k9s /usr/local/bin/
+        rm -f /tmp/k9s_Linux_amd64.tar.gz /tmp/LICENSE /tmp/README.md 2>/dev/null || true
+        echo -e "${GREEN}  ✓ k9s installed${NC}"
+    else
+        echo -e "${YELLOW}  ⚠ k9s download failed — skipping (not required for tutorial)${NC}"
+    fi
+fi
+
+# =============================================================================
+# Step 9: local-path storage provisioner
+# =============================================================================
+step "Install local-path storage provisioner"
+
+if kubectl get deployment local-path-provisioner -n local-path-storage &>/dev/null; then
+    skip "local-path-provisioner deployed"
+else
+    run kubectl apply -f https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.24/deploy/local-path-storage.yaml
+    echo -e "${YELLOW}  ▶ Waiting for provisioner...${NC}"
+    kubectl wait --for=condition=available --timeout=60s deployment/local-path-provisioner -n local-path-storage
+fi
+
+# Ensure it's the default storage class
+if kubectl get storageclass local-path -o jsonpath='{.metadata.annotations.storageclass\.kubernetes\.io/is-default-class}' 2>/dev/null | grep -q "true"; then
+    skip "local-path is default storage class"
+else
+    run kubectl patch storageclass local-path -p '{"metadata": {"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
+fi
+
+validate "storage class exists" "kubectl get storageclass local-path &>/dev/null"
+
+# =============================================================================
+# Step 10: Prometheus + Grafana (kube-prometheus-stack)
+# =============================================================================
+step "Install Prometheus + Grafana"
+
+echo -e "${YELLOW}  ▶ kubectl create namespace monitoring${NC}"
 kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f -
 
-echo "Adding Helm repos for monitoring..."
-helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
-helm repo update
-
-if command -v openssl >/dev/null 2>&1; then
-    GRAFANA_ADMIN_PASSWORD=$(openssl rand -base64 18 | tr -d '=+/')
+if helm repo list 2>/dev/null | grep -q prometheus-community; then
+    skip "prometheus-community helm repo"
 else
-    GRAFANA_ADMIN_PASSWORD="admin-$(date +%s)"
+    run helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
 fi
+run helm repo update
 
-cat <<EOF >/tmp/kube-prometheus-stack-values.yaml
+if helm list -n monitoring 2>/dev/null | grep -q kube-prometheus-stack; then
+    skip "kube-prometheus-stack helm release exists"
+else
+    GRAFANA_PASSWORD="admin-$(date +%s)"
+    cat <<'VALEOF' | sed "s/__GRAFANA_PASSWORD__/${GRAFANA_PASSWORD}/" >/tmp/kube-prometheus-stack-values.yaml
 grafana:
   enabled: true
-  adminPassword: "${GRAFANA_ADMIN_PASSWORD}"
+  adminPassword: "__GRAFANA_PASSWORD__"
   grafana.ini:
     auth:
-      disable_login_form: true
+      disable_login_form: false
     auth.anonymous:
       enabled: true
-      org_role: Viewer
+      org_role: Admin
     server:
       root_url: ""
   service:
@@ -204,357 +285,108 @@ grafana:
     nodePort: 30080
   sidecar:
     dashboards:
-      enabled: true
-      label: grafana_dashboard
-      searchNamespace: monitoring
-      env:
-        SKIP_TLS_VERIFY: "true"
+      enabled: false
     datasources:
-      enabled: true
-      env:
-        SKIP_TLS_VERIFY: "true"
-EOF
+      enabled: false
+  additionalDataSources:
+    - name: Prometheus
+      type: prometheus
+      access: proxy
+      url: http://kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090
+      isDefault: true
+      editable: true
+VALEOF
 
-echo "Installing kube-prometheus-stack..."
-MAX_RETRIES=3
-RETRY_COUNT=0
-
-while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
-    if helm upgrade --install kube-prometheus-stack prometheus-community/kube-prometheus-stack \
+    echo -e "${YELLOW}  ▶ helm upgrade --install kube-prometheus-stack ... (this takes several minutes)${NC}"
+    helm upgrade --install kube-prometheus-stack prometheus-community/kube-prometheus-stack \
         -n monitoring \
         -f /tmp/kube-prometheus-stack-values.yaml \
         --wait \
-        --timeout 10m; then
-        echo "✓ kube-prometheus-stack installed successfully"
-        break
-    else
-        RETRY_COUNT=$((RETRY_COUNT + 1))
-        if [ $RETRY_COUNT -lt $MAX_RETRIES ]; then
-            echo "⚠️  Helm install failed (attempt $RETRY_COUNT/$MAX_RETRIES), retrying in 10 seconds..."
-            sleep 10
-        else
-            echo "❌ Helm install failed after $MAX_RETRIES attempts"
-            echo "   You can retry manually with:"
-            echo "   helm upgrade --install kube-prometheus-stack prometheus-community/kube-prometheus-stack -n monitoring -f /tmp/kube-prometheus-stack-values.yaml --wait --timeout 10m"
-            exit 1
-        fi
-    fi
-done
-
-echo "Provisioning Grafana dashboards..."
-kubectl apply -n monitoring -f - <<'EOF'
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: grafana-dashboard-cluster-overview
-  labels:
-    grafana_dashboard: "1"
-data:
-  cluster-overview.json: |
-    {
-      "annotations": {
-        "list": [
-          {
-            "builtIn": 1,
-            "datasource": "-- Grafana --",
-            "enable": true,
-            "hide": true,
-            "iconColor": "rgba(0, 211, 255, 1)",
-            "name": "Annotations & Alerts",
-            "type": "dashboard"
-          }
-        ]
-      },
-      "panels": [
-        {
-          "type": "stat",
-          "title": "Nodes",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [{ "expr": "count(kube_node_info)", "refId": "A" }],
-          "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 }
-        },
-        {
-          "type": "stat",
-          "title": "Pods",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [{ "expr": "count(kube_pod_info)", "refId": "A" }],
-          "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 }
-        },
-        {
-          "type": "stat",
-          "title": "CPU Usage (cores)",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [
-            {
-              "expr": "sum(rate(container_cpu_usage_seconds_total{job=\"kubelet\",image!=\"\"}[5m]))",
-              "refId": "A"
-            }
-          ],
-          "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 }
-        },
-        {
-          "type": "stat",
-          "title": "Memory Usage (bytes)",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [
-            {
-              "expr": "sum(container_memory_working_set_bytes{job=\"kubelet\",image!=\"\"})",
-              "refId": "A"
-            }
-          ],
-          "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 }
-        },
-        {
-          "type": "timeseries",
-          "title": "CPU Usage by Node",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [
-            { "expr": "sum(rate(node_cpu_seconds_total{mode!=\"idle\"}[5m])) by (instance)", "refId": "A" }
-          ],
-          "gridPos": { "h": 8, "w": 24, "x": 0, "y": 4 }
-        }
-      ],
-      "schemaVersion": 36,
-      "title": "Kubernetes Cluster Overview",
-      "version": 1,
-      "refresh": "30s",
-      "timezone": "browser"
-    }
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: grafana-dashboard-nats
-  labels:
-    grafana_dashboard: "1"
-data:
-  nats.json: |
-    {
-      "annotations": { "list": [] },
-      "panels": [
-        {
-          "type": "stat",
-          "title": "Connections",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [{ "expr": "nats_varz_connections", "refId": "A" }],
-          "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 }
-        },
-        {
-          "type": "stat",
-          "title": "In Msgs",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [{ "expr": "nats_varz_in_msgs", "refId": "A" }],
-          "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 }
-        },
-        {
-          "type": "stat",
-          "title": "Out Msgs",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [{ "expr": "nats_varz_out_msgs", "refId": "A" }],
-          "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 }
-        },
-        {
-          "type": "stat",
-          "title": "CPU (%)",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [{ "expr": "nats_varz_cpu", "refId": "A" }],
-          "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 }
-        },
-        {
-          "type": "timeseries",
-          "title": "Message Rate",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [
-            { "expr": "rate(nats_varz_in_msgs[5m])", "refId": "A" },
-            { "expr": "rate(nats_varz_out_msgs[5m])", "refId": "B" }
-          ],
-          "gridPos": { "h": 8, "w": 24, "x": 0, "y": 4 }
-        }
-      ],
-      "schemaVersion": 36,
-      "title": "NATS Overview",
-      "uid": "04a62f8c-0edb-4cbc-911d-4618788b3189",
-      "version": 2,
-      "refresh": "30s",
-      "timezone": "browser"
-    }
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: grafana-dashboard-etcd
-  labels:
-    grafana_dashboard: "1"
-data:
-  etcd.json: |
-    {
-      "annotations": { "list": [] },
-      "panels": [
-        {
-          "type": "stat",
-          "title": "Has Leader",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [{ "expr": "max(etcd_server_has_leader)", "refId": "A" }],
-          "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 }
-        },
-        {
-          "type": "stat",
-          "title": "DB Size (bytes)",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [{ "expr": "max(etcd_mvcc_db_total_size_in_bytes)", "refId": "A" }],
-          "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 }
-        },
-        {
-          "type": "timeseries",
-          "title": "Proposals Committed",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [
-            { "expr": "rate(etcd_server_proposals_committed_total[5m])", "refId": "A" }
-          ],
-          "gridPos": { "h": 8, "w": 24, "x": 0, "y": 4 }
-        }
-      ],
-      "schemaVersion": 36,
-      "title": "etcd Overview",
-      "version": 1,
-      "refresh": "30s",
-      "timezone": "browser"
-    }
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: grafana-dashboard-dynamo-operator
-  labels:
-    grafana_dashboard: "1"
-data:
-  dynamo-operator.json: |
-    {
-      "annotations": { "list": [] },
-      "panels": [
-        {
-          "type": "text",
-          "title": "Notes",
-          "options": {
-            "content": "This dashboard uses controller-runtime metrics. If you have custom Dynamo metrics, update the queries accordingly.",
-            "mode": "markdown"
-          },
-          "gridPos": { "h": 4, "w": 24, "x": 0, "y": 0 }
-        },
-        {
-          "type": "timeseries",
-          "title": "Reconciles (total)",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [
-            { "expr": "sum(rate(controller_runtime_reconcile_total{job=~\".*dynamo.*\"}[5m]))", "refId": "A" }
-          ],
-          "gridPos": { "h": 8, "w": 24, "x": 0, "y": 4 }
-        },
-        {
-          "type": "timeseries",
-          "title": "Reconcile Errors",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [
-            { "expr": "sum(rate(controller_runtime_reconcile_errors_total{job=~\".*dynamo.*\"}[5m]))", "refId": "A" }
-          ],
-          "gridPos": { "h": 8, "w": 24, "x": 0, "y": 12 }
-        },
-        {
-          "type": "timeseries",
-          "title": "Workqueue Depth",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [
-            { "expr": "sum(workqueue_depth{name=~\".*dynamo.*\"})", "refId": "A" }
-          ],
-          "gridPos": { "h": 8, "w": 24, "x": 0, "y": 20 }
-        }
-      ],
-      "schemaVersion": 36,
-      "title": "Dynamo Operator",
-      "version": 1,
-      "refresh": "30s",
-      "timezone": "browser"
-    }
-EOF
-
-# Wait for Grafana to be ready
-kubectl wait --for=condition=available --timeout=180s deployment/kube-prometheus-stack-grafana -n monitoring
-
-echo "✓ Grove dashboards pre-configured in Grafana"
-echo "  (NATS and etcd will be installed in Lab 3)"
-
-# Final permission fix for any files created by microk8s
-if [ "$(id -u)" -eq 0 ] && [ -d "$HOME/.kube" ]; then
-    chown -R $USER:$USER "$HOME/.kube" 2>/dev/null || true
+        --timeout 10m
 fi
 
-# Verify (without sudo - should work now!)
-echo ""
-echo "Verifying installation..."
-sudo microk8s status
+validate "Grafana is running" "kubectl get deployment kube-prometheus-stack-grafana -n monitoring &>/dev/null"
 
-# Show which binaries we're using
-echo ""
-echo "kubectl binary: $(which kubectl)"
-echo "helm binary: $(which helm)"
+# =============================================================================
+# Step 11: Grafana dashboards (ConfigMaps)
+# =============================================================================
+step "Import Grafana dashboards"
 
-# Test kubectl
-export KUBECONFIG=$HOME/.kube/config
-kubectl version --client
-echo ""
-echo "Testing cluster access..."
-kubectl get nodes 2>/dev/null && echo "✓ kubectl can access cluster without group membership!" || echo "⚠️  kubectl will work after sourcing shell config"
+echo -e "${YELLOW}  ▶ Waiting for Grafana to be ready...${NC}"
+kubectl wait --for=condition=available --timeout=180s deployment/kube-prometheus-stack-grafana -n monitoring
 
-# Test helm
-echo ""
-echo "Testing helm..."
-helm version --short 2>/dev/null && echo "✓ helm is ready!" || echo "⚠️  helm will work after sourcing shell config"
+GRAFANA_URL="http://$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}'):30080"
 
-# Verify storage class
-echo ""
-echo "Verifying storage class..."
-kubectl get storageclass
+# Wait for Grafana to respond
+GRAFANA_READY=false
+for i in $(seq 1 30); do
+    if curl -sf "$GRAFANA_URL/api/health" &>/dev/null; then
+        GRAFANA_READY=true
+        break
+    fi
+    echo -e "${YELLOW}  ⏳ Waiting for Grafana API ($i/30)...${NC}"
+    sleep 5
+done
+
+if [ "$GRAFANA_READY" = false ]; then
+    echo -e "${YELLOW}  ⚠ Grafana API not responding — dashboards will need manual import${NC}"
+fi
+
+import_dashboard() {
+    local name="$1"
+    local json_file="$2"
+
+    if [ ! -f "$json_file" ]; then
+        echo -e "${YELLOW}  ⚠ Dashboard file not found: $json_file${NC}"
+        return 0
+    fi
+
+    echo -e "${YELLOW}  ▶ Importing dashboard: $name${NC}"
+    if curl -sf -X POST "$GRAFANA_URL/api/dashboards/db" \
+        -H "Content-Type: application/json" \
+        -d "{\"dashboard\": $(cat "$json_file"), \"overwrite\": true}" >/dev/null 2>&1; then
+        echo -e "${GREEN}  ✓ Imported: $name${NC}"
+    else
+        echo -e "${YELLOW}  ⚠ Failed to import: $name (import manually via /dashboard/import)${NC}"
+    fi
+    return 0
+}
+
+# Import dashboards from the repo if available
+REPO_DIR="$HOME/dynamo-grove-brev"
+if [ "$GRAFANA_READY" = true ] && [ -d "$REPO_DIR/resources" ]; then
+    import_dashboard "Dynamo Inference" "$REPO_DIR/resources/dynamo-inference-dashboard.json"
+    import_dashboard "NATS Overview" "$REPO_DIR/resources/nats-overview-dashboard.json"
+elif [ "$GRAFANA_READY" = false ]; then
+    echo -e "${YELLOW}  ⚠ Skipping dashboard imports — Grafana not ready${NC}"
+else
+    echo -e "${YELLOW}  ⚠ Repo not found at $REPO_DIR — skipping dashboard imports${NC}"
+    echo -e "${YELLOW}    Import dashboards manually via Grafana UI at /dashboard/import${NC}"
+fi
+
+validate "Grafana is healthy" "curl -sf $GRAFANA_URL/api/health &>/dev/null"
+
+# =============================================================================
+# Final summary
+# =============================================================================
+NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
 
 echo ""
-echo "✅ Kubernetes ready for Dynamo!"
+echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+echo -e "${GREEN}  ✅ Setup complete!${NC}"
+echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 echo ""
-echo "Kubeconfig: ~/.kube/config"
+echo "  kubectl:  $(which kubectl)"
+echo "  helm:     $(which helm)"
+echo "  k9s:      $(which k9s 2>/dev/null || echo 'not installed')"
+echo "  Node IP:  $NODE_IP"
 echo ""
-echo "Quick start (works immediately!):"
-echo "  kubectl get nodes"
-echo "  kubectl get pods -A"
-echo "  kubectl get storageclass"
-echo "  helm version"
-echo "  k9s"
+echo "  Grafana:  http://$NODE_IP:30080  (anonymous access, no login)"
 echo ""
-echo "💡 How it works:"
-echo "  - kubectl, helm, k9s are standalone binaries (/usr/local/bin/)"
-echo "  - uv (fast Python package installer) installed to ~/.cargo/bin/"
-echo "  - Use ~/.kube/config automatically"
-echo "  - Storage provisioner ready for Dynamo PVCs"
-echo "  - Grafana available via NodePort on 30080"
-echo "  - No group membership needed!"
-echo "  - No 'newgrp' or logout required!"
+echo "  Next steps:"
+echo "    1. helm registry login nvcr.io"
+echo "       Username: \$oauthtoken"
+echo "       Password: <your NGC API key from https://ngc.nvidia.com/>"
 echo ""
-echo "Grafana access:"
-echo "  URL: http://<node-ip>:30080"
-echo "  Anonymous access enabled (no login required)"
-echo "  Hint: get node IPs with 'kubectl get nodes -o wide'"
-echo ""
-echo "Grove (Lab 3):"
-echo "  Dashboards pre-configured: NATS Overview, etcd Overview"
-echo "  Components will be installed when you run Lab 3"
-echo ""
-echo "Next steps:"
-echo "  1. Set up NGC authentication (required for Dynamo container images):"
-echo "     Get your NGC API key from: https://ngc.nvidia.com/"
-echo "     Then run: helm registry login nvcr.io"
-echo "     Username: \$oauthtoken"
-echo "     Password: <your NGC API key>"
-echo ""
-echo "  2. Start the guides:"
-echo "     jupyter lab"
-echo "     Then open: 01-dynamo-deployment-guide.ipynb"
-echo ""
-echo "  3. Or browse the README.md for detailed information"
+echo "    2. Open Jupyter and start 01-dynamo-deployment-guide.ipynb"
 echo ""
