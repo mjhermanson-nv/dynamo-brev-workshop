@@ -908,7 +908,7 @@ print(f"✅ AIPerf {version} installed" if result.returncode == 0 and version el
 
 ### Step 2: Run the Baseline Benchmark (One User at a Time)
 
-> ⚠️ **Run benchmarks in a terminal, not in a notebook cell.** AIPerf draws a live dashboard and runs for a minute or two, which notebook cells don't handle well.
+> ⚠️ **Run benchmarks in a terminal, not in a notebook cell.** AIPerf draws a live dashboard and runs for a few minutes, which notebook cells don't handle well.
 
 1. Open a terminal: **File → New → Terminal**
 2. Paste and run:
@@ -918,6 +918,10 @@ cd ~/dynamo-grove-brev && resources/run-benchmark.sh baseline
 ```
 
 This sends 50 requests **one at a time** (concurrency 1), each with a ~550-token prompt and a 150-token answer, and takes about 3 minutes. If the model ends an answer before 150 tokens, AIPerf prints an `OSL mismatch` warning (OSL = output sequence length). That's harmless: the results report the real lengths. With only one request in flight there's no queueing, so the numbers show the best-case latency of this deployment.
+
+> 💡 **Expected messages in AIPerf's Application Logs panel.** Two kinds are harmless:
+> - Yellow `GPU Telemetry: http://localhost:9400/metrics is not reachable` warnings, and later `Optional service 'gpu_telemetry_manager' ... missed heartbeats`. AIPerf looks for NVIDIA's GPU metrics exporter (DCGM exporter) on this machine's `localhost`, but here it runs inside Kubernetes, so AIPerf continues without GPU data. You'll see these GPU metrics in Prometheus and Grafana in Lab 2.
+> - Red `ERROR` lines that mention `on_profiling_progress` and `active_app`. They come from a display bug in the dashboard of AIPerf 0.14.0, not from your deployment. Parts of the dashboard may stop updating, but the benchmark keeps running and its results are complete.
 
 ### Step 3: Run the High-Concurrency Benchmark
 
