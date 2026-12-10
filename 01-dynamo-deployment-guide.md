@@ -20,7 +20,7 @@ jupyter:
 
 ## Overview
 
-In this lab you will take an empty Kubernetes cluster with two GPUs and turn it into an OpenAI-compatible LLM endpoint powered by **NVIDIA Dynamo 1.7.1**. The deployment uses **disaggregated serving**: one GPU only reads prompts (the *prefill* phase), the other GPU only writes answers (the *decode* phase), and Dynamo moves the model's working memory (the *KV cache*) between them.
+In this lab you will take an empty Kubernetes cluster with two GPUs and turn it into an OpenAI-compatible LLM endpoint powered by **NVIDIA Dynamo 1.7.1**. The model is **NVIDIA Nemotron 3.5 Bolt**, a small *multimodal* model: you can send it text and images. The deployment uses **disaggregated serving**: one GPU only reads prompts (the *prefill* phase), the other GPU only writes answers (the *decode* phase), and Dynamo moves the model's working memory (the *KV cache*) between them.
 
 ```
                        your curl / Python / AIPerf requests
@@ -43,11 +43,13 @@ In this lab you will take an empty Kubernetes cluster with two GPUs and turn it 
 - 🎓 The two phases of LLM inference (prefill and decode) and why Dynamo can split them across GPUs
 - 🎓 How a Kubernetes *operator* turns one high-level resource (a `DynamoGraphDeployment`) into pods and services
 - 🎓 How to install Dynamo with Helm, deploy a model, and expose it with a Kubernetes Service
-- 🎓 How to call the model with curl and with the OpenAI Python SDK
+- 🎓 How to call the model with curl and with the OpenAI Python SDK, including images and "thinking"
+- 🎓 How a multimodal model turns an image into tokens, and what an image costs
 - 🎓 How to prove that prefill and decode really ran on different GPUs
+- 🎓 How sliding-window attention and KV sharing make this model's KV cache small, checked by measuring what moves between the GPUs
 - 🎓 How to load-test an LLM endpoint with AIPerf and read the results (TTFT, ITL, throughput)
 
-**Duration**: ~75 minutes
+**Duration**: ~90 minutes
 
 ### How to use this notebook
 
@@ -58,19 +60,24 @@ In this lab you will take an empty Kubernetes cluster with two GPUs and turn it 
 
 ---
 
-## Background: Five Ideas You Need for This Lab
+## Background: Six Ideas You Need for This Lab
 
 **1. Prefill and decode.** When you send a prompt to an LLM, two different kinds of work happen:
 - **Prefill**: the model reads the whole prompt at once. All prompt tokens are processed in parallel, so this phase is limited by the GPU's raw compute. It produces the first output token. Its duration is what you feel as **time to first token (TTFT)**.
 - **Decode**: the model writes the answer one token at a time. Each step is small, but it has to read the model weights and the KV cache from GPU memory every time, so this phase is limited by memory bandwidth. The time between tokens is the **inter-token latency (ITL)**.
 
-**2. The KV cache.** While reading the prompt, every layer of the model computes a *key* and a *value* vector for every token. These are stored in GPU memory as the **KV cache** and reused for every token the model generates, so the prompt never has to be re-read. The KV cache is the "working memory" of a request, and it can be large: for the model in this lab it is 128 KB per token (a key and a value × 32 layers × 8 key/value heads × 128 numbers × 2 bytes each), so a 4,000-token prompt needs about 500 MB. (This lab stores the KV cache with 8-bit numbers instead, which halves that; Section 3 explains why.)
+**2. The KV cache.** While reading the prompt, every layer of the model computes a *key* and a *value* vector for every token. These are stored in GPU memory as the **KV cache** and reused for every token the model generates, so the prompt never has to be re-read. The KV cache is the "working memory" of a request, and it can be large. For a typical model of this generation such as Llama 3.1 8B, it is 128 KiB per token (a key and a value × 32 layers × 8 key/value heads × 128 numbers × 2 bytes each), so a 4,000-token prompt needs about 500 MiB. The model in this lab was designed to need much less, about 6 to 18 KiB per token. Section 5 explains how, and measures it.
 
 **3. Disaggregated serving.** On a normal ("aggregated") server, the same GPU interleaves prefill and decode work for many users, and a big prefill can stall everyone else's token stream. Dynamo can run them on **separate workers**: prefill workers process prompts, then hand the KV cache to decode workers, which stream out the answer. Each pool can then be sized and tuned for its own job. The KV cache handoff uses **NIXL** (the NVIDIA Inference Xfer Library), which picks the fastest path available (NVLink, RDMA networking, or plain TCP).
 
-**4. Kubernetes in one paragraph.** A **Pod** is one or more containers scheduled together on a machine. A **Deployment** keeps a desired number of identical pods running. A **Service** gives pods a stable network address (a `ClusterIP` service is reachable only inside the cluster; a `NodePort` service also opens a port on the machine itself). A **Secret** stores credentials, a **Job** runs a task to completion, and a **Namespace** is a folder that groups all of these. **Helm** installs packaged applications ("charts"). Kubernetes can be extended with **Custom Resource Definitions (CRDs)**, new object types, plus an **operator**: a controller that watches those objects and creates the real pods and services for you.
+**4. Images are tokens too.** A **multimodal** model accepts other inputs besides text: images, and for this model also audio. The language model itself can only process tokens, so a smaller network inside the model, the **vision encoder**, first cuts the image into small patches and turns them into a sequence of vectors. Those vectors are placed into the prompt where the image was, and from then on the language model treats them like the vectors of text tokens. They are called **image tokens** (or *soft tokens*, because they are not words from the vocabulary). Three consequences you'll see in this lab:
+- An image is part of the **prompt**. It is processed during prefill, counted in `prompt_tokens`, and takes space in the KV cache like text does.
+- An image adds extra **compute** to prefill, because the vision encoder runs first. It hardly changes decode: once the prompt has been processed, the image is just more tokens in the KV cache.
+- The model in this lab turns every image into at most 280 tokens, however large the picture is.
 
-**5. Dynamo's building blocks.**
+**5. Kubernetes in one paragraph.** A **Pod** is one or more containers scheduled together on a machine. A **Deployment** keeps a desired number of identical pods running. A **Service** gives pods a stable network address (a `ClusterIP` service is reachable only inside the cluster; a `NodePort` service also opens a port on the machine itself). A **Secret** stores credentials, a **Job** runs a task to completion, and a **Namespace** is a folder that groups all of these. **Helm** installs packaged applications ("charts"). Kubernetes can be extended with **Custom Resource Definitions (CRDs)**, new object types, plus an **operator**: a controller that watches those objects and creates the real pods and services for you.
+
+**6. Dynamo's building blocks.**
 
 | Component | What it does | In this lab |
 |-----------|--------------|-------------|
@@ -92,10 +99,10 @@ In this lab you will take an empty Kubernetes cluster with two GPUs and turn it 
 This cell prints the settings used throughout the lab. The defaults are correct for the workshop environment, so you normally don't need to change anything.
 
 ```bash
-export RELEASE_VERSION=${RELEASE_VERSION:-1.7.1}             # Dynamo version (Helm chart and container images)
-export NAMESPACE=${NAMESPACE:-dynamo}                        # Kubernetes namespace for everything we create
-export CACHE_PATH=${CACHE_PATH:-/data/huggingface-cache}     # folder on this machine that caches model weights
-export MODEL=${MODEL:-nvidia/Llama-3.1-Nemotron-Nano-8B-v1}  # Hugging Face model we will serve
+export RELEASE_VERSION=${RELEASE_VERSION:-1.7.1}                # Dynamo version (Helm chart and container images)
+export NAMESPACE=${NAMESPACE:-dynamo}                          # Kubernetes namespace for everything we create
+export CACHE_PATH=${CACHE_PATH:-/data/huggingface-cache}        # folder on this machine that caches model weights
+export MODEL=${MODEL:-nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16}  # Hugging Face model we will serve
 
 # The node's internal IP address; services exposed with NodePort are reachable here.
 NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
@@ -297,9 +304,13 @@ fi
 
 ### Step 1: Download the Model Once with a Kubernetes Job
 
-The model is NVIDIA's [**Llama-3.1-Nemotron-Nano-8B-v1**](https://huggingface.co/nvidia/Llama-3.1-Nemotron-Nano-8B-v1), an 8-billion-parameter model. NVIDIA built it from Meta's Llama 3.1 8B Instruct and trained it further for reasoning, chat, retrieval-augmented generation (RAG) and tool calling. It is public on Hugging Face, so no token is needed, and its license allows commercial use.
+The model is NVIDIA's [**Nemotron 3.5 Bolt E2B**](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16), released in November 2026. It is a small multimodal model: it reads text, images and audio, and writes text. It can also *think* (reason step by step) before it answers, when you ask it to. The parts of its name:
+- **E2B** means about 2 billion *effective* parameters. The model has 5.1 billion parameters in total, but 2.3 billion of them are **per-layer embeddings**: lookup tables from which each layer reads one small vector per token. Reading a row of a table is cheap compared with multiplying by a weight matrix, so each token costs about as much computation as in a 2-billion-parameter model. The image and audio encoders are also part of the total.
+- **BF16** is the number format of the weights: 16-bit "brain floating point", 2 bytes per parameter. The files are about 10 GB.
 
-Both workers load the same model weights (about 16 GB) from a **shared cache folder on this machine** (`/data/huggingface-cache`), mounted into each pod with a `hostPath` volume. If both workers started with an empty cache, they would download the same files at the same time and fight over the cache's file locks; one of them would crash and restart. Downloading once, before the workers start, avoids that and makes their startup faster.
+The model is public on Hugging Face, released under the OpenMDW-1.1 license, so no token is needed.
+
+Both workers load the same model weights (about 10 GB) from a **shared cache folder on this machine** (`/data/huggingface-cache`), mounted into each pod with a `hostPath` volume. If both workers started with an empty cache, they would download the same files at the same time and fight over the cache's file locks; one of them would crash and restart. Downloading once, before the workers start, avoids that and makes their startup faster.
 
 A **Job** is the Kubernetes way to run a task to completion (unlike a Deployment, which keeps pods running forever). This Job uses the same Dynamo runtime image as the workers, which also means the large image (several GB) is downloaded now rather than later.
 
@@ -309,7 +320,7 @@ A **Job** is the Kubernetes way to run a task to completion (unlike a Deployment
 export RELEASE_VERSION=${RELEASE_VERSION:-1.7.1}
 export NAMESPACE=${NAMESPACE:-dynamo}
 export CACHE_PATH=${CACHE_PATH:-/data/huggingface-cache}
-export MODEL=${MODEL:-nvidia/Llama-3.1-Nemotron-Nano-8B-v1}
+export MODEL=${MODEL:-nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16}
 mkdir -p artifacts
 
 cat > artifacts/model-cache-job.yaml <<EOF
@@ -370,7 +381,9 @@ done
 
 echo ""
 echo "=== Model cache on this machine ==="
-du -sh ${CACHE_PATH}/hub/models--* 2>/dev/null
+# -L follows the cache's links to the files: newer Hugging Face libraries keep the large files
+# in a shared store under hub/, and the model's folder only links to them
+du -shL ${CACHE_PATH}/hub/models--* 2>/dev/null
 ```
 
 ### Step 2: Write the DynamoGraphDeployment
@@ -386,9 +399,10 @@ This manifest is the heart of the lab. Read it before running the cell. The impo
 | `podTemplate:` | A normal Kubernetes pod spec. The operator adds what Dynamo needs (ports, probes, environment) |
 | `image: .../vllm-runtime:1.7.1` | One image contains the frontend and the vLLM worker code |
 | `python3 -m dynamo.vllm --model ...` | Starts a Dynamo worker that wraps the vLLM engine |
-| `--kv-cache-dtype fp8` | Stores the KV cache as 8-bit floating-point numbers (**FP8**) instead of 16-bit ones: half the GPU memory per token, so twice as many tokens fit, and half the bytes NIXL has to move from the prefill worker to the decode worker. Both workers need the same setting, because the decode worker receives the prefill worker's KV cache byte for byte |
 | `--disaggregation-mode prefill` / `decode` | The only real difference between the two workers: which phase each one handles |
 | `--kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":...}'` | Tells vLLM to send (`kv_producer`) or receive (`kv_consumer`) KV caches through NIXL |
+| `--enable-multimodal` | Lets the worker accept images in requests. Without it, Dynamo's vLLM worker serves text only |
+| `--dyn-reasoning-parser gemma4` | Tells the frontend how to separate the model's *thinking* from its answer (Section 4, Step 6). Bolt belongs to the Gemma 4 model family (its architecture is `Gemma4ForConditionalGeneration`), so it uses the `gemma4` format |
 | `nvidia.com/gpu: "1"` | Each worker gets exactly one dedicated GPU |
 | `HF_HOME` + `hostPath` volume | Both workers read the weights you just downloaded |
 
@@ -397,7 +411,7 @@ Notice how little the **frontend** needs: just an image. The operator knows how 
 ```bash
 export RELEASE_VERSION=${RELEASE_VERSION:-1.7.1}
 export CACHE_PATH=${CACHE_PATH:-/data/huggingface-cache}
-export MODEL=${MODEL:-nvidia/Llama-3.1-Nemotron-Nano-8B-v1}
+export MODEL=${MODEL:-nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16}
 mkdir -p artifacts
 
 cat > artifacts/vllm-disagg.yaml <<EOF
@@ -431,12 +445,13 @@ spec:
           args:
           - --model
           - ${MODEL}
-          - --kv-cache-dtype               # store the KV cache in FP8 (8 bits per number)
-          - fp8
           - --disaggregation-mode
           - prefill
           - --kv-transfer-config
           - '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
+          - --enable-multimodal              # accept images in requests
+          - --dyn-reasoning-parser           # separate "thinking" from the answer
+          - gemma4
           env:
           - name: HF_HOME
             value: ${CACHE_PATH}
@@ -466,12 +481,13 @@ spec:
           args:
           - --model
           - ${MODEL}
-          - --kv-cache-dtype               # store the KV cache in FP8 (8 bits per number)
-          - fp8
           - --disaggregation-mode
           - decode
           - --kv-transfer-config
           - '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
+          - --enable-multimodal
+          - --dyn-reasoning-parser
+          - gemma4
           env:
           - name: HF_HOME
             value: ${CACHE_PATH}
@@ -499,10 +515,10 @@ echo "   Model:      ${MODEL}"
 `kubectl apply` sends the manifest to Kubernetes. Within a second the operator notices the new `DynamoGraphDeployment` and creates three pods. Each worker then:
 1. starts the container (fast, because the image is already on this machine),
 2. loads the model weights onto its GPU (a few seconds),
-3. compiles and warms up the model with `torch.compile` and CUDA graphs (30-60 seconds),
+3. measures how much memory the vision encoder needs, then compiles and warms up the model with `torch.compile` and CUDA graphs (about a minute),
 4. registers itself so the frontend can find it.
 
-The deployment is **Ready** when every pod passes its health check, usually 1-3 minutes after you apply it. The cell below prints progress every 15 seconds.
+The deployment is **Ready** when every pod passes its health check, usually 2-4 minutes after you apply it. The cell below prints progress every 15 seconds.
 
 ```bash
 export NAMESPACE=${NAMESPACE:-dynamo}
@@ -567,9 +583,12 @@ done
 ### Step 5: Read the Worker Logs
 
 Logs are the first place to look when something is wrong, and they also show what a worker does at startup. This cell prints the most informative startup lines of the prefill worker:
-- `Model loading took X GiB`: GPU memory used by the weights (about 15 GiB for this 8-billion-parameter model: 2 bytes per parameter)
+- `Gemma4 model has heterogeneous head dimensions {'sliding_attention': 256, 'full_attention': 512}`: this model has two kinds of attention layers with different vector sizes (Section 5 explains them). vLLM's default attention kernels need a single size, so it uses its Triton-based kernels instead (`TRITON_ATTN`).
+- `Model loading took X GiB`: GPU memory used by the weights, about 9.75 GiB (5.1 billion parameters × 2 bytes, including the image and audio encoders)
+- `Encoder cache ... budget of N tokens`: room reserved for the vision encoder's output while requests with images are being processed
 - `torch.compile took X s` / `Graph capturing finished`: one-time warm-up optimizations
-- `GPU KV cache size: N tokens`: how many tokens of KV cache fit in the remaining GPU memory. This decides how many requests (and how long a context) the worker can handle at once.
+- `Available KV cache memory` and `GPU KV cache size: N tokens`: how much GPU memory is left for the KV cache, and how many tokens fit in it. This decides how many requests (and how long a context) the worker can handle at once. Notice how large it is: about 4.8 million tokens in about 29 GiB. With the 128 KiB per token of Llama 3.1 8B (Background, idea 2), the same memory would hold only about 240,000 tokens. Section 5 shows where the difference comes from.
+- `Maximum concurrency for 131,072 tokens per request`: the longest prompt plus answer the model accepts (its *context length*) is 131,072 tokens. The number after it is how many requests of that maximum length would fit in the KV cache at the same time.
 
 ```bash
 export NAMESPACE=${NAMESPACE:-dynamo}
@@ -577,8 +596,8 @@ POD=$(kubectl get pods -n $NAMESPACE -l nvidia.com/dynamo-component-type=prefill
 
 echo "=== Startup highlights from $POD ==="
 kubectl logs $POD -n $NAMESPACE -c main | sed 's/\x1b\[[0-9;]*m//g' \
-    | grep -E 'Initializing a V1 LLM engine|Model loading took|torch.compile took|Graph capturing finished|Available KV cache memory|GPU KV cache size' \
-    | sed -E 's/^\(EngineCore[^)]*\) //' | cut -c1-170
+    | grep -E 'heterogeneous head dimensions|Model loading took|Encoder cache will be initialized|torch.compile took|Graph capturing finished|Available KV cache memory|GPU KV cache size' \
+    | sed -E 's/^\((EngineCore|MainProcess)[^)]*\) //' | cut -c1-200
 
 echo ""
 echo "💡 To follow a pod's logs live, run this in a terminal:  kubectl logs -f $POD -n $NAMESPACE"
@@ -635,8 +654,9 @@ fi
 
 ### Objectives
 - Call the OpenAI-compatible API with curl, with and without streaming
-- See how sampling parameters change the output
+- See how sampling parameters change the output, and where their defaults come from
 - Use the official OpenAI Python SDK against Dynamo
+- Switch on the model's thinking, and send it images
 
 Dynamo's frontend implements the same HTTP API as OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/completions`), so existing tools and SDKs work by changing only the base URL.
 
@@ -663,7 +683,7 @@ This is a normal OpenAI chat request: a list of `messages`, each with a `role` (
 In the response, look at:
 - `choices[0].message.content`: the answer
 - `finish_reason`: `stop` means the model ended its answer by itself; `length` means it hit `max_tokens`
-- `usage`: how many tokens the prompt and the answer used. The prompt is longer than your message because the model's **chat template** wraps every message in special tokens (a role header such as `user`, and an end-of-message marker) and adds an empty system message.
+- `usage`: how many tokens the prompt and the answer used. The prompt is a little longer than your message because the model's **chat template** wraps every message in special tokens that mark who is speaking. `reasoning_tokens` counts *thinking* tokens; it's 0 because thinking is off (Step 6 turns it on).
 
 ```bash
 NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
@@ -671,7 +691,7 @@ NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="
 curl -s http://$NODE_IP:30100/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "nvidia/Llama-3.1-Nemotron-Nano-8B-v1",
+    "model": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
     "messages": [{"role": "user", "content": "In two sentences, what does a GPU do?"}],
     "max_tokens": 100
   }' | python3 -m json.tool
@@ -687,7 +707,7 @@ NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="
 curl -s -N http://$NODE_IP:30100/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "nvidia/Llama-3.1-Nemotron-Nano-8B-v1",
+    "model": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
     "messages": [{"role": "user", "content": "Write a haiku about Kubernetes."}],
     "max_tokens": 40,
     "stream": true
@@ -699,47 +719,52 @@ curl -s -N http://$NODE_IP:30100/v1/chat/completions \
 At each step the model produces a probability for every possible next token, and **sampling parameters** decide how one is picked:
 - `temperature: 0`: always take the most likely token (deterministic; repeated runs give the same text)
 - higher `temperature` (for example `1.0`): sample more freely (more varied, more "creative")
-- `top_p: 0.9`: only sample from the most likely tokens that together make up 90% of the probability
+- `top_p: 0.95`: only sample from the most likely tokens that together make up 95% of the probability
+- `top_k: 64`: only sample from the 64 most likely tokens
 
-The cell sends the same prompt twice at each temperature. Compare the answers.
+**If a request doesn't set these parameters, the model's own defaults apply.** Model authors publish recommended defaults in the model's `generation_config.json`, and vLLM uses them. For Bolt they are `temperature` 1.0, `top_p` 0.95 and `top_k` 64, so the requests you sent so far were *sampled*, not deterministic. Run Step 2 again and the wording may change.
+
+The cell asks for a short poem three times with the model's defaults, three times with `temperature` 0, and three times with a high `temperature` (each poem is printed on one line, with ` / ` between its lines). Compare the answers.
 
 ```bash
 NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
 
-ask() {  # $1 = temperature
+ask() {  # $1 = extra JSON fields with sampling parameters ("" = the model's defaults)
   curl -s http://$NODE_IP:30100/v1/chat/completions -H 'Content-Type: application/json' -d "{
-      \"model\": \"nvidia/Llama-3.1-Nemotron-Nano-8B-v1\",
-      \"messages\": [{\"role\": \"user\", \"content\": \"Suggest a name for a GPU-powered coffee shop. Reply with the name only.\"}],
-      \"temperature\": $1, \"top_p\": 0.9, \"max_tokens\": 15
-    }" | python3 -c 'import json,sys; print("   ", json.load(sys.stdin)["choices"][0]["message"]["content"].strip())'
+      \"model\": \"nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16\",
+      \"messages\": [{\"role\": \"user\", \"content\": \"Write a haiku about GPUs.\"}],
+      \"max_tokens\": 40 $1
+    }" | python3 -c 'import json,sys; print("   ", json.load(sys.stdin)["choices"][0]["message"]["content"].strip().replace("\n", " / "))'
 }
 
-echo "temperature 0.0 (deterministic):"; ask 0.0; ask 0.0
+echo "model defaults (temperature 1.0, top_p 0.95, top_k 64):"; ask ""; ask ""; ask ""
 echo ""
-echo "temperature 1.2 (creative):";      ask 1.2; ask 1.2
+echo "temperature 0 (deterministic):";                          ask ', "temperature": 0'; ask ', "temperature": 0'; ask ', "temperature": 0'
+echo ""
+echo "temperature 1.5 (more random):";                          ask ', "temperature": 1.5'; ask ', "temperature": 1.5'; ask ', "temperature": 1.5'
 ```
+
+> 💡 For demos and tests, `temperature: 0` gives repeatable answers. For real use, start from the model's recommended defaults: very low temperatures can make some models repeat themselves.
 
 ### Step 5: Use the OpenAI Python SDK
 
 Because Dynamo is OpenAI-compatible, the official `openai` Python package works by pointing `base_url` at your frontend. The API key can be any string: this lab's endpoint has no authentication. In production you would put an API gateway with authentication in front of the frontend.
 
-This model also has a **reasoning switch**, set with the system message:
-- `detailed thinking off`: answer directly. With no system message at all, as in the earlier requests, the model also answers directly, but its model card recommends always setting the switch.
-- `detailed thinking on`: *reason* step by step first, between `<think>` and `</think>`, then answer. That helps with problems that need several steps, but the reasoning can add hundreds or thousands of tokens to an answer.
+The first request is an ordinary chat with a **system message**, the usual place for instructions about tone and format.
 
-Any other instruction, such as "answer with the amount only", goes in the user message. The model card also recommends different sampling settings for the two modes: greedy decoding (`temperature=0`) with reasoning off, and `temperature=0.6` with `top_p=0.95` with reasoning on.
-
-The cell asks a classic trick question twice, once with each setting, and prints how many tokens the model generated, how long it took, the start of its reasoning (if any) and its answer (just the beginning and the end, if the answer is long). The second request takes 10-30 seconds.
+If the `openai` package is missing, the cell installs it into the notebook's Python environment first. It uses `uv`, a fast Python package manager that the instance setup installed in `~/.local/bin`, because this environment was created with uv and has no `pip`.
 
 ```python
+import os
+import shutil
 import subprocess
 import sys
-import time
 
 try:
     from openai import OpenAI
 except ImportError:
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "openai"], check=True)
+    uv = shutil.which("uv") or os.path.expanduser("~/.local/bin/uv")
+    subprocess.run([uv, "pip", "install", "--quiet", "--python", sys.executable, "openai==3.66.0"], check=True)
     from openai import OpenAI
 
 node_ip = subprocess.run(
@@ -747,48 +772,121 @@ node_ip = subprocess.run(
     capture_output=True, text=True, check=True,
 ).stdout.strip()
 
+MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
 client = OpenAI(base_url=f"http://{node_ip}:30100/v1", api_key="not-needed")
 
-
-def ask(question, thinking):
-    """Ask one question with the reasoning switch set to "on" or "off", and print what came back."""
-    if thinking == "on":
-        sampling = {"temperature": 0.6, "top_p": 0.95}   # the model card's settings for reasoning
-    else:
-        sampling = {"temperature": 0}                    # greedy: always the most likely token
-    start = time.time()
-    response = client.chat.completions.create(
-        model="nvidia/Llama-3.1-Nemotron-Nano-8B-v1",
-        messages=[
-            {"role": "system", "content": f"detailed thinking {thinking}"},
-            {"role": "user", "content": question},
-        ],
-        max_tokens=3000,
-        **sampling,
-    )
-    seconds = time.time() - start
-    reasoning, _, answer = response.choices[0].message.content.rpartition("</think>")
-    reasoning = reasoning.replace("<think>", "").strip()   # empty when the model answered directly
-    print(f"detailed thinking {thinking}: {response.usage.completion_tokens} tokens in {seconds:.1f} s")
-    if reasoning:
-        print(f"   reasoning: {' '.join(reasoning.split())[:200]} ...")
-    answer = " ".join(answer.split())
-    if len(answer) > 400:   # a long answer: show its start and its end, where the final result usually is
-        answer = answer[:150] + " ... " + answer[-250:]
-    print(f"   answer:    {answer}")
-
-
-QUESTION = ("A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. "
-            "How much does the ball cost? Answer with the amount only.")
-print(f"Question: {QUESTION}\n")
-ask(QUESTION, "off")
+response = client.chat.completions.create(
+    model=MODEL,
+    messages=[
+        {"role": "system", "content": "You are a concise teacher."},
+        {"role": "user", "content": "Explain the KV cache of an LLM in two sentences."},
+    ],
+    max_tokens=120,
+)
+print(response.choices[0].message.content)
 print("")
-ask(QUESTION, "on")
+print(f"✅ prompt tokens: {response.usage.prompt_tokens}, answer tokens: {response.usage.completion_tokens}")
 ```
 
-The correct answer is **\$0.05**: the bat then costs \$1.05, and \$1.05 + \$0.05 = \$1.10. Without reasoning, the model most likely answered **\$0.10**, the intuitive but wrong answer, in a fraction of a second. With reasoning, it worked through the arithmetic first and got it right (`\boxed{...}` is notation that math-trained models use to mark a final answer). Sometimes it also writes out its calculation after the reasoning, despite "amount only"; the final amount is then at the end. But it generated hundreds of tokens to get there, so that one request took far longer and used far more GPU time than a direct answer. That trade-off is why reasoning is a switch: applications turn it on only for questions that need it.
+### Step 6: Let the Model Think
 
-> 🎓 **Try it**: run the cell again. With reasoning on, the model samples (`temperature=0.6`), so its reasoning, its length and sometimes its answer change from run to run. Then try another classic: `QUESTION = "Sally has 3 brothers. Each of her brothers has 2 sisters. How many sisters does Sally have? Answer with the number only."` (the answer is 1).
+Bolt can **think** before it answers: it first writes out its reasoning step by step, then the answer. Thinking helps with problems that need several steps, but it makes every answer longer, so it is **off by default**: the model's chat template has a switch called `enable_thinking`, which is `false` unless the request sets it.
+
+A request sets chat template switches with `chat_template_kwargs`. That field is not part of the OpenAI API, so the OpenAI SDK sends it through `extra_body`, which adds fields to the request as they are.
+
+Because the workers were started with `--dyn-reasoning-parser gemma4`, the frontend separates the two parts of the output: the reasoning arrives in `message.reasoning_content` and the answer in `message.content`. Without a parser, both would be mixed together in `content`.
+
+The cell asks the same question with thinking off and on (with `temperature: 0`, so that your output matches the text below).
+
+```python
+import textwrap
+
+question = "A train leaves at 9:40 and arrives at 11:15. How many minutes is the trip? Reply with just the number."
+
+for thinking in [False, True]:
+    response = client.chat.completions.create(
+        model=MODEL,
+        messages=[{"role": "user", "content": question}],
+        max_tokens=2000,
+        temperature=0,
+        extra_body={"chat_template_kwargs": {"enable_thinking": thinking}},   # the chat template switch
+    )
+    message = response.choices[0].message
+    reasoning = getattr(message, "reasoning_content", None)
+    details = response.usage.completion_tokens_details
+    thinking_tokens = (details.reasoning_tokens if details else 0) or 0
+    print(f"━━ enable_thinking={thinking}: {response.usage.completion_tokens} output tokens, "
+          f"{thinking_tokens} of them thinking")
+    if reasoning:
+        print("Reasoning (first 600 characters):")
+        print(textwrap.indent(reasoning[:600], "    "))
+    print(f"Answer: {message.content}\n")
+```
+
+**What to notice**
+- Both answers are 95, but the thinking request generated about 1,100 tokens, almost all of them thinking, instead of 3. Every one of them costs decode time (about 9 seconds here, at about 8 ms per token), which is why thinking is a switch.
+- `reasoning_tokens` in `usage` counts the thinking part of the output.
+
+### Step 7: Send an Image
+
+In a chat message, `content` can be a **list of parts** instead of a string: text parts (`{"type": "text", ...}`) and image parts (`{"type": "image_url", "image_url": {"url": ...}}`). The URL can be a web address, which the server downloads, or a **data URL** that carries the image itself in the request: `data:image/png;base64,` followed by the image file encoded as base64 text. This lab uses data URLs with small images from the repository's `resources/images/` folder, so nothing depends on outside websites.
+
+For each image the cell:
+1. shows the image,
+2. sends the question **without** the image (`max_tokens: 1`, just to count its prompt tokens),
+3. sends the question **with** the image, and prints the answer.
+
+The difference between the two prompt sizes is what the image costs in tokens.
+
+```python
+import base64
+import os
+import struct
+
+from IPython.display import Image, display
+
+IMAGES = os.path.expanduser("~/dynamo-grove-brev/resources/images")
+
+
+def image_part(filename):
+    """A chat content part that carries the image itself, as a base64 data URL."""
+    with open(os.path.join(IMAGES, filename), "rb") as f:
+        encoded = base64.b64encode(f.read()).decode()
+    return {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}}
+
+
+def png_size(filename):
+    """Width and height of a PNG file (stored in bytes 16-23 of the file)."""
+    with open(os.path.join(IMAGES, filename), "rb") as f:
+        return struct.unpack(">II", f.read(24)[16:24])
+
+
+for filename, question in [
+    ("shapes.png", "What shapes do you see, and what color is each one?"),
+    ("sign.png", "What does the sign say?"),
+    ("large.png", "Describe this image in one sentence."),
+]:
+    display(Image(filename=os.path.join(IMAGES, filename), width=240))
+    text_only = client.chat.completions.create(
+        model=MODEL, max_tokens=1, messages=[{"role": "user", "content": question}])
+    with_image = client.chat.completions.create(
+        model=MODEL, max_tokens=80, temperature=0,
+        messages=[{"role": "user", "content": [{"type": "text", "text": question}, image_part(filename)]}])
+    width, height = png_size(filename)
+    file_kb = os.path.getsize(os.path.join(IMAGES, filename)) / 1024
+    image_tokens = with_image.usage.prompt_tokens - text_only.usage.prompt_tokens
+    print(f"{filename}: {width}x{height} pixels, {file_kb:.0f} KB file")
+    print(f"   prompt tokens: {text_only.usage.prompt_tokens} without the image, {with_image.usage.prompt_tokens} with it "
+          f"→ the image cost {image_tokens} tokens")
+    print(f"   Q: {question}")
+    print(f"   A: {with_image.choices[0].message.content}\n")
+```
+
+**What to notice**
+- Every image costs the same: 268 tokens. `large.png` has more than 6 times as many pixels as the others, yet it doesn't cost more: Bolt's image processor resizes every image to fit a budget of at most 280 tokens before the vision encoder runs. The price of an image is fixed and predictable. Other models work differently: some cut large images into tiles and charge for each tile, so a big photo can cost thousands of tokens.
+- The image's tokens are prompt tokens like any other, so they also take space in the KV cache. Section 5 measures how much.
+
+> 🎓 **Try it**: ask your own question about `chart.png` (a bar chart), or ask a follow-up question about one of the images. To ask about an image in a follow-up, send the earlier messages again, including the image: the model keeps no memory between requests.
 
 ---
 
@@ -797,6 +895,7 @@ The correct answer is **\$0.05**: the bat then costs \$1.05, and \$1.05 + \$0.05
 ### Objectives
 - Follow a single request through the frontend, prefill and decode logs
 - Use worker metrics to confirm that both GPUs worked on every request and that KV cache moved between them
+- Predict how many bytes of KV cache a prompt needs, and check the prediction against what NIXL moved, for text and for an image
 
 So far you have only seen the frontend answer. Let's prove that two GPUs shared the work.
 
@@ -804,7 +903,7 @@ So far you have only seen the frontend answer. Let's prove that two GPUs shared 
 
 Every request gets an ID. The frontend returns it in the response (`"id": "chatcmpl-<request-id>"`) and every component writes it in its logs. The cell sends one request, searches each pod's logs for that ID, and prints each matching line as *time (with milliseconds), event, and the most useful fields*:
 - **frontend**: `request received`, then two `route request completed` lines: the first when the **prefill** worker finished, the second when the **decode** worker finished. Each names the worker it used (`worker_id`). The final `request completed` line is a summary of the whole request: total time (`elapsed_ms`), token counts, time to first token (`ttft_ms`), average inter-token latency (`avg_itl_ms`), and which prefill and decode workers served it.
-- **prefill**: received the request and completed it after only about 30 milliseconds: it only computes the KV cache of the prompt and the first token.
+- **prefill**: received the request and completed it a few tens of milliseconds later: it only computes the KV cache of the prompt and the first token.
 - **decode**: received the request right after prefill finished, pulled the KV cache from the prefill GPU with NIXL (not logged per request; Step 2 shows it in the metrics), generated the rest of the answer, and completed.
 
 The workers' `instance_id` is the same number as the frontend's `worker_id`: that's how you match the lines up. `router_mode=RoundRobin` is the frontend's default way to pick a worker; with one worker of each kind there is nothing to choose yet. Lab 3 switches on the KV-aware router.
@@ -814,7 +913,7 @@ export NAMESPACE=${NAMESPACE:-dynamo}
 NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
 
 RESPONSE=$(curl -s http://$NODE_IP:30100/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model": "nvidia/Llama-3.1-Nemotron-Nano-8B-v1", "messages": [{"role": "user", "content": "Name three primary colors."}], "max_tokens": 30}')
+  -d '{"model": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16", "messages": [{"role": "user", "content": "Name three primary colors."}], "max_tokens": 30}')
 REQUEST_ID=$(echo "$RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"].split("-", 1)[1])')
 echo "Answer:     $(echo "$RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])')"
 echo "Request ID: $REQUEST_ID"
@@ -870,7 +969,121 @@ echo ""
 echo "💡 Both workers handled the same requests: prefill built each KV cache, decode received it and generated the answer."
 ```
 
-> 🎓 **Is disaggregation faster here?** Not necessarily, and that's an important lesson. On this single machine the two worker pods exchange the KV cache over the pod network, which moves only a few hundred MB per second. The short prompts you have sent so far have small KV caches that move quickly. The benchmarks in the next section use ~550-token prompts: with the FP8 KV cache, the KV cache of each one is about 38 MB, and moving it takes about 140 ms, while the prefill computation itself takes only about 50 ms. So most of the time to first token you'll measure is spent moving the KV cache from one pod to the other. That's why this lab stores the KV cache in FP8: when we tested with the default 16-bit KV cache (75 MB per prompt), the time to first token was about 1.6 times as long with one user (384 ms instead of 245 ms) and 2.3 times as long with 8 users (1.6 s instead of 0.7 s). Disaggregation pays off at scale: with large models, long prompts and many users, keeping big prefills from interrupting token generation (and sizing the prefill and decode pools separately) improves throughput and latency consistency. In production, NIXL moves the KV cache over NVLink or RDMA networking, which is much faster. In Lab 3 you'll run the same model *aggregated* and can compare the numbers.
+### Step 3: What Exactly Moved? Bolt's Small KV Cache
+
+In the Background section you saw that a typical model such as Llama 3.1 8B needs 128 KiB of KV cache per token. Bolt was designed to need far less. The numbers that decide it are in the model's `config.json` (the architecture description that comes with the weights):
+
+| Setting | Value | Meaning |
+|---------|-------|---------|
+| `num_hidden_layers` | 35 | Layers in the language model |
+| `layer_types` | 28 × `sliding_attention`, 7 × `full_attention` | A repeating pattern: 4 sliding-window layers, then 1 full-attention layer |
+| `sliding_window` | 512 | A sliding-window layer only looks at the last 512 tokens |
+| `num_key_value_heads` | 1 | One key vector and one value vector per token and layer, shared by all 8 attention heads |
+| `head_dim` / `global_head_dim` | 256 / 512 | The size of those vectors, in sliding-window / full-attention layers |
+| `num_kv_shared_layers` | 20 | The last 20 layers reuse the KV cache of earlier layers instead of storing their own |
+
+Three design choices make the cache small:
+1. **One key/value head per layer.** Llama 3.1 8B stores 8 pairs of key and value vectors per token and layer; Bolt stores 1.
+2. **Sliding-window attention.** In 28 of the 35 layers, each token only *attends to* (looks back at) the previous 512 tokens. Those layers only ever need the KV cache of the last 512 tokens, so their share of the cache stops growing once a prompt is longer than that. The 7 full-attention layers see the whole context; they are what lets the model use information from far back in a long prompt.
+3. **KV sharing.** The last 20 layers don't store a KV cache at all: each one reuses the keys and values of an earlier layer of the same kind. Only the first 15 layers store KV: 12 sliding-window layers and 3 full-attention layers.
+
+For each layer that stores KV, one token needs (key + value) × 1 head × vector size × 2 bytes:
+
+| Layers that store KV | KV per token | Which tokens they keep |
+|----------------------|--------------|------------------------|
+| 12 sliding-window layers | 12 × (2 × 256 × 2 bytes) = 12 KiB | only the last 512 |
+| 3 full-attention layers | 3 × (2 × 512 × 2 bytes) = 6 KiB | all of them |
+
+So a prompt of up to 512 tokens needs about 18 KiB per token, and every token beyond that adds only 6 KiB. A 4,000-token prompt needs about 6 MiB (the windows) + 4,000 × 6 KiB ≈ 30 MiB, instead of the 500 MiB of Llama 3.1 8B.
+
+One more detail makes the prediction exact. vLLM stores the KV cache in **blocks**, fixed-size pages like the memory pages of an operating system, and a request always gets whole blocks: 16 tokens per block in the full-attention layers and 32 in the sliding-window layers (32 KiB per block and layer, either way). For the sliding-window layers, vLLM keeps at most 17 blocks per request: the 512-token window plus one block of slack. So:
+
+```
+bytes = 3 layers × ceil(tokens / 16) × 32 KiB  +  12 layers × min(ceil(tokens / 32), 17) × 32 KiB
+```
+
+The cell tests this prediction. It sends prompts of different lengths plus a question about an image, one at a time, and reads the decode worker's NIXL counters before and after each one. Every prompt starts with a random tag, so no two prompts begin the same way (the last row shows why that matters), and the last prompt is the previous one sent again. The last column shows what Llama 3.1 8B would have to move for the same number of tokens. (Python cells share their variables: this cell uses `client`, `MODEL` and `image_part` from Section 4, so run those cells first if you restarted the kernel.)
+
+```python
+import json
+import math
+import subprocess
+import time
+import urllib.request
+import uuid
+
+KiB = 1024
+
+
+def decode_pod_ip():
+    return subprocess.run(
+        ["kubectl", "get", "pods", "-n", "dynamo", "-o", "jsonpath={.items[0].status.podIP}", "-l",
+         "nvidia.com/dynamo-component-type=decode,nvidia.com/dynamo-graph-deployment-name=vllm-disagg"],
+        capture_output=True, text=True, check=True).stdout.strip()
+
+
+def nixl_totals():
+    """(bytes moved, number of transfers, seconds spent) since the decode worker started."""
+    with urllib.request.urlopen(f"http://{decode_pod_ip()}:9090/metrics", timeout=5) as response:
+        text = response.read().decode()
+
+    def total(name):
+        return sum(float(line.rsplit(" ", 1)[1]) for line in text.splitlines() if line.startswith(name + "{"))
+    return (total("vllm:nixl_bytes_transferred_sum"), total("vllm:nixl_xfer_time_seconds_count"),
+            total("vllm:nixl_xfer_time_seconds_sum"))
+
+
+def predicted_bytes(tokens):
+    full_attention = 3 * math.ceil(tokens / 16) * 32 * KiB             # 3 layers keep every token
+    sliding_window = 12 * min(math.ceil(tokens / 32), 17) * 32 * KiB   # 12 layers keep ~512 tokens
+    return full_attention + sliding_window
+
+
+def handbook(rules):
+    """A text prompt that grows with `rules` (about 23 tokens per rule)."""
+    return "\n".join(f"Rule {i}: procedure {i} needs check {i * 7 % 13} and sign-off by team {i % 5}."
+                     for i in range(1, rules + 1)) + "\nHow many rules are there?"
+
+
+def tagged(text):
+    """Start the text with a random tag, so that it shares no beginning with any earlier prompt."""
+    return f"[{uuid.uuid4().hex[:8]}] {text}"
+
+
+long_prompt = tagged(handbook(240))
+prompts = [
+    ("short question",           tagged("What is the capital of France?")),
+    ("image + question",         [{"type": "text", "text": tagged("What shapes do you see?")}, image_part("shapes.png")]),
+    ("text, ~image length",      tagged(handbook(12))),
+    ("text, ~550 tokens",        tagged(handbook(23))),
+    ("text, ~1,500 tokens",      tagged(handbook(64))),
+    ("text, ~5,500 tokens",      long_prompt),
+    ("the same prompt again",    long_prompt),
+]
+
+print(f"{'prompt':<24}{'tokens':>8}{'moved':>11}{'predicted':>11}{'per token':>11}{'transfer':>10}"
+      f"{'Llama 3.1 8B':>14}")
+for label, content in prompts:
+    before = nixl_totals()
+    response = client.chat.completions.create(model=MODEL, max_tokens=5, temperature=0,
+                                              messages=[{"role": "user", "content": content}])
+    time.sleep(1)                                    # let the metrics catch up
+    after = nixl_totals()
+    moved, transfers, seconds = (a - b for a, b in zip(after, before))
+    tokens = response.usage.prompt_tokens
+    print(f"{label:<24}{tokens:>8}{moved / 1e6:>8.2f} MB{predicted_bytes(tokens) / 1e6:>8.2f} MB"
+          f"{moved / tokens / KiB:>7.1f} KiB{1000 * seconds / max(transfers, 1):>7.1f} ms"
+          f"{tokens * 128 * KiB / 1e6:>11.1f} MB")
+```
+
+**What to notice**
+- **Measured equals predicted, to the byte**, for every new prompt: the KV cache is laid out exactly as the configuration says.
+- **The cost per token falls as prompts grow**, from about 18 KiB (more for very short prompts, which still fill whole blocks) toward 6 KiB, because the sliding-window layers stop growing after 512 tokens.
+- **The image prompt follows the same formula as the text prompts.** Once the vision encoder has turned the image into tokens, the KV cache doesn't know or care where those tokens came from, so the image prompt moves about as much as the text prompt of about the same length. Notice the size, though: the PNG file is 3 KB, but the KV cache of the image prompt is about 5 MB.
+- **Transfer time grows with size.** On this machine NIXL moves the KV cache at roughly 220-250 MB/s, so every megabyte adds about 4-5 ms to the time to first token. Llama 3.1 8B would move about 6-7 times more data for the short prompts and 18 times more for the longest one.
+- **The same prompt again moved almost nothing.** The decode worker has a prefix cache of its own, and it still held the KV cache of the previous request. So it only asked the prefill worker for the blocks it didn't have: the last block of each layer, which holds the end of the prompt. That's 0.49 MB instead of about 43 MB. Prefix caching saves transfers as well as computation. It's also why every prompt here starts with a random tag: the handbook prompts share their first rules, and without the tags the decode worker would reuse those blocks, and less would move than predicted. (Lab 3 shows that for prompts that only *begin* the same way, Bolt's sliding-window layers need one more setting before they can reuse the cache.)
+
+> 🎓 **Is disaggregation faster here?** Not necessarily, and that's an important lesson. On this single machine the two worker pods exchange the KV cache over the pod network, which is much slower than the NVLink or RDMA links that NIXL uses in production. The benchmarks in the next section use ~550-token prompts: the KV cache of each one is about 10 MB, and moving it takes about 45 ms, while the prefill computation itself takes about 25 ms. So a large part of the time to first token you'll measure is spent moving the KV cache from one pod to the other, even with Bolt's small cache (Llama 3.1 8B would move 70 MB per request). Disaggregation pays off at scale: with large models, long prompts and many users, keeping big prefills from interrupting token generation (and sizing the prefill and decode pools separately) improves throughput and latency consistency. In Lab 3 you'll run the same model *aggregated* and can compare the numbers.
 
 ---
 
@@ -894,21 +1107,24 @@ Each latency metric is reported as an average and as percentiles: **p50** (the m
 
 ### Step 1: Install AIPerf
 
-This installs a pinned AIPerf version into the notebook's Python environment, which is also on the `PATH` of JupyterLab terminals.
+This installs a pinned AIPerf version with `uv tool install`, which works like `pipx`: the tool gets a Python environment of its own, so AIPerf's dependencies can't clash with JupyterLab's, and the `aiperf` command goes into `~/.local/bin`, which is on the `PATH` of JupyterLab terminals.
 
 ```python
+import os
+import shutil
 import subprocess
-import sys
 
-result = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "aiperf==0.14.0"])
-version = subprocess.run([sys.executable, "-m", "pip", "show", "aiperf"], capture_output=True, text=True).stdout
-version = next((line.split(":", 1)[1].strip() for line in version.splitlines() if line.startswith("Version:")), None)
+uv = shutil.which("uv") or os.path.expanduser("~/.local/bin/uv")
+result = subprocess.run([uv, "tool", "install", "--quiet", "aiperf==0.14.0"])
+# Lines like "aiperf v0.14.0". The kernel asks programs for colored output (FORCE_COLOR=1), so turn that off to read it
+tools = subprocess.run([uv, "tool", "list", "--color", "never"], capture_output=True, text=True).stdout
+version = next((line.split()[1].lstrip("v") for line in tools.splitlines() if line.startswith("aiperf ")), None)
 print(f"✅ AIPerf {version} installed" if result.returncode == 0 and version else "❌ AIPerf installation failed (see the error above)")
 ```
 
 ### Step 2: Run the Baseline Benchmark (One User at a Time)
 
-> ⚠️ **Run benchmarks in a terminal, not in a notebook cell.** AIPerf draws a live dashboard and runs for a few minutes, which notebook cells don't handle well.
+> ⚠️ **Run benchmarks in a terminal, not in a notebook cell.** AIPerf draws a live dashboard and runs for a minute or two, which notebook cells don't handle well.
 
 1. Open a terminal: **File → New → Terminal**
 2. Paste and run:
@@ -917,7 +1133,7 @@ print(f"✅ AIPerf {version} installed" if result.returncode == 0 and version el
 cd ~/dynamo-grove-brev && resources/run-benchmark.sh baseline
 ```
 
-This sends 50 requests **one at a time** (concurrency 1), each with a ~550-token prompt and a 150-token answer, and takes about 3 minutes. If the model ends an answer before 150 tokens, AIPerf prints an `OSL mismatch` warning (OSL = output sequence length). That's harmless: the results report the real lengths. With only one request in flight there's no queueing, so the numbers show the best-case latency of this deployment.
+This sends 100 requests **one at a time** (concurrency 1), each with a ~550-token prompt and a 150-token answer, and takes about two minutes. The prompts are random text, so the model sometimes ends an answer before 150 tokens; AIPerf then prints an `OSL mismatch` warning (OSL = output sequence length). That's expected, and the results report the real lengths. With only one request in flight there's no queueing, so the numbers show the best-case latency of this deployment.
 
 > 💡 **Expected messages in AIPerf's Application Logs panel.** Two kinds are harmless:
 > - Yellow `GPU Telemetry: http://localhost:9400/metrics is not reachable` warnings, and later `Optional service 'gpu_telemetry_manager' ... missed heartbeats`. AIPerf looks for NVIDIA's GPU metrics exporter (DCGM exporter) on this machine's `localhost`, but here it runs inside Kubernetes, so AIPerf continues without GPU data. You'll see these GPU metrics in Prometheus and Grafana in Lab 2.
@@ -931,7 +1147,7 @@ In the same terminal:
 cd ~/dynamo-grove-brev && resources/run-benchmark.sh high
 ```
 
-This keeps **8 requests in flight** at all times (200 requests in total) and takes about 1.5 minutes. Before you look at the results, predict what happens to TTFT, ITL and total output throughput compared with the baseline.
+This keeps **8 requests in flight** at all times (200 requests in total) and takes about 40 seconds. Before you look at the results, predict what happens to TTFT, ITL and total output throughput compared with the baseline.
 
 ### Step 4: Compare the Runs
 
@@ -965,10 +1181,10 @@ else:
               f"{r['output_token_throughput']['avg']:>14.0f}{r['request_throughput']['avg']:>7.2f}")
 ```
 
-**How to read the comparison**
-- **Throughput goes up a lot** with 8 concurrent requests: the GPUs process requests in *batches*, and a batch of 8 costs barely more per step than a batch of 1.
-- **ITL goes up a little**: each decode step now does more work.
-- **TTFT goes up**, but not because the prefill worker is overloaded: each prefill still takes only about 70 ms. With 8 requests in flight, several KV-cache transfers from the prefill pod to the decode pod run at the same time and share the pod network, so each transfer takes longer (about 240 ms instead of 140 ms when we tested) and each request waits longer for its first token. (In Lab 2 you'll measure each part of the TTFT with Prometheus.)
+**How to read the comparison** (the numbers in brackets are from our test runs; yours will be close)
+- **Throughput goes up a lot** with 8 concurrent requests (about 120 → 770 output tokens per second): the GPUs process requests in *batches*, and a batch of 8 costs barely more per step than a batch of 1.
+- **ITL goes up a little** (about 7.9 → 8.6 ms): each decode step now does more work.
+- **TTFT goes up** (about 95 → 250 ms on average; it varies from run to run), mostly because of the KV-cache transfers. With 8 requests in flight, several transfers from the prefill pod to the decode pod run at the same time and share the same connection, so each one takes longer (about 145 ms instead of 45). The prefill computation also waits a little more (about 50 ms instead of 25), because prompts that arrive together queue up behind each other. (In Lab 2 you'll measure each part of the TTFT with Prometheus.)
 - This is the fundamental trade-off of LLM serving: **throughput (cost per token) versus latency (user experience)**. Dynamo's features (disaggregation, KV-aware routing, autoscaling with the Planner) are tools for getting more of both.
 
 > 💡 **Optional**: `resources/run-benchmark.sh rate` sends a steady 4 requests per second instead of a fixed concurrency, which is closer to real traffic. In Lab 2 you'll run the same load as `high` for 2 minutes (`sustained` mode) and watch it live in Grafana.
@@ -1003,6 +1219,11 @@ kubectl get events -n $NAMESPACE --field-selector type=Warning --sort-by=.lastTi
 | `curl: (7) Failed to connect ... 30100` | NodePort service missing or frontend not ready | Re-run Section 3 Step 6; check `kubectl get endpointslices -n dynamo` |
 | `{"error": ... "model not found"}` | No worker has registered the model yet | Wait for Ready; check `curl http://$NODE_IP:30100/v1/models` |
 | `kubectl apply` rejected with a webhook error | The operator's validation caught a mistake in the manifest | Read the message: it names the field that's wrong |
+| The first requests after startup take a second or more | vLLM compiles some GPU kernels the first time it sees a new request shape (the worker log says `Triton kernel JIT compilation during inference`) | Nothing: it happens once per shape, and later requests are fast |
+| An image request fails, or the model says it can't see an image | The workers were started without `--enable-multimodal`, or the image part is malformed | Check the worker `args` in `artifacts/vllm-disagg.yaml`; check that the data URL starts with `data:image/png;base64,` |
+| `reasoning_content` is missing | Thinking is off (the default), or the workers have no `--dyn-reasoning-parser` | Send `"chat_template_kwargs": {"enable_thinking": true}`; without a parser, the reasoning appears inside `content` |
+| `FileNotFoundError` for `~/.local/bin/uv` when installing `openai` or AIPerf | The instance setup didn't finish | In a terminal: `bash ~/dynamo-grove-brev/oneshot.sh` (safe to run again), then rerun the cell |
+| `No module named pip` | A cell or command tried to use `pip`: the notebook's environment was created with uv and has none | Use `~/.local/bin/uv pip install --python ~/.venv/bin/python <package>` |
 
 **Useful commands**
 
@@ -1024,8 +1245,11 @@ k9s -n dynamo                                                   # terminal UI fo
 - ✅ The KV cache is the per-request working memory that disaggregated serving moves between GPUs with NIXL
 - ✅ The Dynamo operator turns one `DynamoGraphDeployment` into pods, services and discovery records
 - ✅ Dynamo 1.7 needs no etcd or NATS: discovery uses the Kubernetes API and requests use direct TCP
-- ✅ The frontend is OpenAI-compatible: curl and the OpenAI SDK work unchanged
+- ✅ The frontend is OpenAI-compatible: curl and the OpenAI SDK work unchanged, and `extra_body` passes extra fields such as `chat_template_kwargs`
+- ✅ Requests without sampling parameters use the model's recommended defaults from its `generation_config.json`
+- ✅ Images become prompt tokens (at most 280 per image for this model), which are computed during prefill and stored in the KV cache like text
 - ✅ Logs and metrics prove each request visited both the prefill and the decode GPU
+- ✅ Sliding-window attention, a single KV head and KV sharing shrink Bolt's KV cache to 6-18 KiB per token, and you can predict the bytes NIXL moves exactly
 - ✅ Load testing shows the throughput-versus-latency trade-off
 
 ### Next Steps

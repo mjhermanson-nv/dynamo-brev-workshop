@@ -43,20 +43,22 @@ LLMs can skip work for any part of a prompt they have seen recently (the **prefi
 
 **What you'll learn**
 - 🎓 How **prefix caching** lets an engine skip recomputing a prompt's beginning, and how to see it in the API response
+- 🎓 Why a model with sliding-window attention needs one extra vLLM setting to make prefix caching reliable
 - 🎓 Why several workers behind a simple load balancer waste their caches
 - 🎓 How Dynamo's router learns each worker's cache contents (**KV events**) and scores workers (**cost = prefill work + decode load**)
 - 🎓 How to compare routing strategies with a controlled experiment, and why results under load can differ
+- 🎓 What the router can't see in a request with a picture, and how **session affinity** keeps follow-up questions about one picture on one worker
 - 🎓 When to choose aggregated workers, KV-aware routing or disaggregation
 
-**Duration**: ~60 minutes
+**Duration**: ~75 minutes
 
 **Prerequisites**: Labs 1 and 2. This lab **replaces** the Lab 1 deployment, because it needs both GPUs.
 
 ---
 
-## Background: Four Ideas You Need for This Lab
+## Background: Five Ideas You Need for This Lab
 
-**1. Blocks and prefix caching.** vLLM stores the KV cache in **blocks** of 16 tokens. Each block is identified by a hash of its own tokens *and of all the tokens before it*. So two prompts share cached blocks only for an identical **prefix** (beginning): the same system prompt, the same document, the same earlier turns of a conversation. When a new prompt starts with blocks that are still in GPU memory, vLLM reuses them instead of recomputing them. This is **prefix caching**, and it is on by default. The API reports it in `usage.prompt_tokens_details.cached_tokens`.
+**1. Blocks and prefix caching.** vLLM stores the KV cache in **blocks** of consecutive tokens (for Bolt, 16 tokens in the full-attention layers and 32 in the sliding-window layers, as you saw in Lab 1, Section 5). Each block is identified by a hash of its own tokens *and of all the tokens before it*. So two prompts share cached blocks only for an identical **prefix** (beginning): the same system prompt, the same document, the same earlier turns of a conversation. When a new prompt starts with blocks that are still in GPU memory, vLLM reuses them instead of recomputing them. This is **prefix caching**, and it is on by default. The API reports it in `usage.prompt_tokens_details.cached_tokens`. With Bolt, a hit always covers whole 32-token blocks, because it has to cover whole blocks in both kinds of layers.
 
 ```
 prompt 1:   [ document A .................................... ][ question 1 ]
@@ -64,9 +66,17 @@ prompt 2:   [ document A .................................... ][ question 2 ]
              └───── same tokens → same block hashes → reused ──┘└─ computed ─┘
 ```
 
-**2. Several workers, several separate caches.** To serve more users, you run several identical workers. This is **data parallelism**: each worker has a full copy of the model on its own GPU, and its own KV cache. A simple load balancer such as round-robin doesn't know what each cache holds. With 2 workers, a follow-up question about document A lands on a worker that has never seen A about half of the time. With 8 workers that happens 7 times out of 8. Every such **miss** recomputes the whole document, and the same document ends up cached on several workers, which wastes GPU memory.
+**2. Prefix caching with a sliding window.** 28 of Bolt's 35 layers use **sliding-window attention**: they only look at the most recent 512 tokens, so vLLM frees their older KV blocks while a request runs. That saves a lot of memory, but it complicates prefix caching. Take a 2,000-token document followed by question 1. To answer question 2 about the same document without recomputing it, the full-attention layers need all of the document's KV blocks (they are still there), and the sliding-window layers need the KV of the **512 tokens just before question 2**. Those blocks were freed while question 1 was processed, unless vLLM kept them.
 
-**3. The KV-aware router.** Dynamo's router keeps track of what each worker has cached:
+vLLM does keep some of them, as **checkpoints**: the sliding-window blocks needed to resume a prompt at one particular position. The vLLM setting `--prefix-cache-retention-interval` decides how many checkpoints it keeps:
+- `0` (the default) keeps only a few, at positions vLLM already knows matter, for example where two earlier prompts started to differ. When we tested Bolt with the default, the *first* follow-up question about a long document often missed the cache, and only the later ones hit.
+- `512` also keeps a checkpoint every 512 tokens. Because the window is exactly 512 tokens long, that keeps all of the sliding-window blocks, and the first follow-up question hits too.
+
+This lab uses `512`. The price is memory: cached prompts now keep their sliding-window blocks as well, until the cache needs the space for something else.
+
+**3. Several workers, several separate caches.** To serve more users, you run several identical workers. This is **data parallelism**: each worker has a full copy of the model on its own GPU, and its own KV cache. A simple load balancer such as round-robin doesn't know what each cache holds. With 2 workers, a follow-up question about document A lands on a worker that has never seen A about half of the time. With 8 workers that happens 7 times out of 8. Every such **miss** recomputes the whole document, and the same document ends up cached on several workers, which wastes GPU memory.
+
+**4. The KV-aware router.** Dynamo's router keeps track of what each worker has cached:
 - Whenever a worker's vLLM engine stores or removes a KV block, the worker publishes a **KV event** ("worker 2 stored blocks with hashes h1, h2, h3...").
 - The router, which runs inside the frontend, applies these events to a **global index**: a prefix tree of block hashes that answers "how many leading blocks of this prompt does each worker already have?"
 - For every request it computes a **cost** for each worker and picks the cheapest:
@@ -78,9 +88,11 @@ cost  =  prefill blocks                                 +  decode blocks
          plus prefill work already queued on it             one (a measure of how busy it is)
 ```
 
-A cache hit makes the prefill part small; a busy worker makes the decode part large. So the router is a **cost optimizer**, not a "sticky" rule: it balances cache reuse against load.
+A cache hit makes the prefill part small; a busy worker makes the decode part large. So the router is a **cost optimizer**, not a "sticky" rule: it balances cache reuse against load. The router counts everything in blocks of 16 tokens, the block size of Bolt's full-attention layers.
 
-**4. No NATS in Dynamo 1.x.** Earlier Dynamo releases carried KV events over a NATS message bus, which you had to install. In Dynamo 1.7 each worker forwards its engine's events over Dynamo's **event plane** (direct ZMQ connections to the routers), and the router finds the workers through Kubernetes. There is nothing extra to install.
+The router can only be as right as its picture of the caches. If a worker claims blocks that it can't actually reuse (without the retention setting from idea 2, for example), the router sends a follow-up question to that worker and the worker recomputes the document anyway.
+
+**5. No NATS in Dynamo 1.x.** Earlier Dynamo releases carried KV events over a NATS message bus, which you had to install. In Dynamo 1.7 each worker forwards its engine's events over Dynamo's **event plane** (direct ZMQ connections to the routers), and the router finds the workers through Kubernetes. There is nothing extra to install.
 
 ---
 
@@ -97,7 +109,7 @@ A GPU assigned to a pod is reserved for it until the pod stops, even when it's i
 ```bash
 export RELEASE_VERSION=${RELEASE_VERSION:-1.7.1}
 export NAMESPACE=${NAMESPACE:-dynamo}
-export MODEL=${MODEL:-nvidia/Llama-3.1-Nemotron-Nano-8B-v1}
+export MODEL=${MODEL:-nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16}
 NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
 
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -159,15 +171,15 @@ Compare this manifest with Lab 1's `vllm-disagg.yaml`:
 | `replicas: 2` | Two identical workers, one GPU each. The operator creates one Kubernetes Deployment with 2 pods |
 | `DYN_ROUTER_MODE: kv` | Makes the frontend's router KV-aware. Other modes include `round-robin` (the default), `random` and `least-loaded` |
 | `--kv-events-config` | Tells vLLM to publish an event for every KV block it stores or removes (`enable_kv_cache_events`). The events go to a ZMQ socket inside the pod (`publisher: zmq`, port 20080), where the Dynamo worker process picks them up and forwards them to the router |
-
-The workers keep vLLM's default 16-bit KV cache (no `--kv-cache-dtype fp8`). Aggregated workers never send their KV cache to another pod, and that transfer was the main reason for FP8 in Lab 1.
+| `--prefix-cache-retention-interval 512` | Keeps the sliding-window blocks of cached prompts, so the first follow-up question about a document hits the cache (Background, idea 2) |
+| `--enable-multimodal`, `--dyn-reasoning-parser gemma4` | The same as in Lab 1: accept pictures, and separate the model's "thinking" from its answer |
 
 The router mode comes from the variable `ROUTER_MODE` (default `kv`), so you can generate the same manifest with a different mode later.
 
 ```bash
 export RELEASE_VERSION=${RELEASE_VERSION:-1.7.1}
 export CACHE_PATH=${CACHE_PATH:-/data/huggingface-cache}
-export MODEL=${MODEL:-nvidia/Llama-3.1-Nemotron-Nano-8B-v1}
+export MODEL=${MODEL:-nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16}
 export ROUTER_MODE=${ROUTER_MODE:-kv}
 mkdir -p artifacts
 
@@ -207,6 +219,11 @@ spec:
           - ${MODEL}
           - --kv-events-config
           - '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:20080","enable_kv_cache_events":true}'
+          - --prefix-cache-retention-interval   # keep sliding-window blocks for prefix caching
+          - "512"
+          - --enable-multimodal                 # accept pictures in requests
+          - --dyn-reasoning-parser              # separate "thinking" from the answer
+          - gemma4
           env:
           - name: HF_HOME
             value: ${CACHE_PATH}
@@ -283,7 +300,7 @@ spec:
 EOF
 kubectl apply -f artifacts/frontend-nodeport-lab3.yaml -n $NAMESPACE
 
-for i in $(seq 1 30); do
+for i in $(seq 1 30); do                   # wait until the new frontend answers on port 30100
     curl -sf -m 5 http://$NODE_IP:30100/v1/models | grep -q Nemotron && break
     sleep 2
 done
@@ -324,7 +341,7 @@ kubectl logs $FRONTEND -n $NAMESPACE -c main | clean | grep -E 'Initializing Kub
 ### Step 1: Helper Functions
 
 This cell defines the tools for the experiments:
-- `make_document(name, run_id)` builds a "handbook" of about 2,400 tokens. Each run gets a new `run_id`, written at the very start of the document, so documents are new every run (the workers' caches remember earlier runs for a long time).
+- `make_document(name, run_id)` builds a "handbook" of about 2,800 tokens. Each run gets a new `run_id`, written at the very start of the document, so documents are new every run (the workers' caches remember earlier runs for a long time).
 - `ask(document, question)` sends the document as the system message and a question as the user message, with `max_tokens: 1`. A one-token answer means the time measured is essentially the time to process the prompt (the TTFT), which is what caching speeds up.
 - `which_worker(...)` tells which worker served a request by reading each worker's request counter (`dynamo_component_requests_total`, from Lab 2) before and after.
 - `run_experiment()` asks 4 questions about each of 3 documents and prints one line per request.
@@ -341,7 +358,7 @@ import uuid
 
 NAMESPACE = "dynamo"
 DEPLOYMENT = "vllm-agg-router"
-MODEL = "nvidia/Llama-3.1-Nemotron-Nano-8B-v1"
+MODEL = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
 
 
 def kubectl_json(*args):
@@ -440,7 +457,8 @@ def run_experiment():
     print()
     print(f"Misses: {len(misses)} of {len(results)} requests had to process their whole document")
     if hits and misses:
-        print(f"Average time: miss {sum(misses) / len(misses):.0f} ms, hit {sum(hits) / len(hits):.0f} ms")
+        median = lambda times: sorted(times)[len(times) // 2]
+        print(f"Typical time (median): miss {median(misses):.0f} ms, hit {median(hits):.0f} ms")
 
 
 print(f"✅ Helpers ready. Workers: {[name for name, _ in pods('worker')]}")
@@ -448,9 +466,11 @@ print(f"✅ Helpers ready. Workers: {[name for name, _ in pods('worker')]}")
 
 ### Step 2: The Same Document Twice
 
-Ask two different questions about the same new document. The first request computes the whole prompt. The second one starts with the same ~2,400 tokens, so the worker that served the first request can reuse almost all of them: look at `cached` and at the time.
+Ask two different questions about the same new document. The first request computes the whole prompt. The second one starts with the same ~2,700 tokens (everything but the question), so the worker that served the first request can reuse almost all of them: look at `cached` and at the time.
 
-`cached` is always a multiple of 16 (whole blocks), and stops at the last full block before the prompt differs (the question).
+`cached` is always a multiple of 32 (whole blocks, see Background, idea 1), and stops at the last full block before the prompt differs (the question).
+
+> 🎓 **Without the retention setting**: when we tested Bolt with vLLM's default (`--prefix-cache-retention-interval 0`), the second question about a 5,000-token document came back with `cached 0`, even though the same worker had just processed the same document: the sliding-window blocks it needed had already been freed. The third and later questions hit, because by then vLLM had kept a checkpoint where the prompts diverge. The router, meanwhile, predicted a hit every time.
 
 ```python
 document = make_document("A", uuid.uuid4().hex[:8])
@@ -478,7 +498,8 @@ The experiment sends 12 requests in this order: question 1 about documents A, B 
 **What to expect**
 - **3 misses out of 12**: only the first question about each document. Every follow-up goes to the worker that already has the document cached.
 - The first question about a new document can go to either worker: no worker has it cached and both are idle, so their costs are equal. Several documents may well end up on the same worker; that's fine.
-- Hits take a fraction of the time of misses.
+- Hits take a fraction of the time of misses: in our runs about 22 ms instead of about 95 ms.
+- The very first long request on a worker can take a second or more: vLLM compiles some GPU kernels the first time it sees a new prompt size (Lab 1, Troubleshooting). That's why the cell reports the **median** time, which one slow request can't distort.
 
 ```python
 run_experiment()
@@ -490,9 +511,11 @@ For each request, the frontend logs the worker it selected and the cost (`logit`
 
 The router logs worker IDs as decimal numbers, while each worker labels its metrics with the same ID in hexadecimal; the cell uses that to show pod names.
 
-**How to read the costs** (one block = 16 tokens; a document prompt is about 150 blocks):
-- **Miss**: nothing cached, so the prefill part is the whole prompt (~150 blocks) and the decode part is the blocks this request will hold (~150). Cost ≈ 300.
-- **Hit**: all but the last few blocks are cached (`cached blocks` ≈ 145-151), so the prefill part drops to a few blocks. Cost ≈ 150 + 2 ≈ 152. The cheaper worker wins.
+**How to read the costs** (one router block = 16 tokens; a document prompt of ~2,800 tokens is about 175 blocks):
+- **Miss**: nothing cached, so the prefill part is the whole prompt (~175 blocks) and the decode part is the blocks this request will hold (~175). Cost ≈ 350.
+- **Hit**: all but the last block or two are cached (`cached blocks` ≈ 170-177), so the prefill part drops to a block or two. Cost ≈ 175 + 2 ≈ 177. The cheaper worker wins.
+
+Notice that the router's `cached blocks` (16-token blocks) can be one or two blocks more than the worker's `cached` tokens divided by 16. The worker's hits come in 32-token steps (Background, idea 1), so it may recompute up to 31 tokens that the router counted as cached. In our run, for example, the router counted 177 cached blocks (2,832 tokens) for document B, and the worker reported `cached` 2,816 (88 blocks of 32 tokens).
 
 ```python
 def router_decisions(last=12):
@@ -539,7 +562,7 @@ The router's index is only as good as the events it receives. Both ends publish 
 - On each **worker**: `dynamo_component_kv_publisher_zmq_events_total`, the KV events its publisher accepted from vLLM (`stored` when blocks are added to the cache, `removed` when they are evicted).
 - On the **frontend**: `dynamo_component_kv_cache_events_applied`, the events the router applied to its index (`status="ok"` if they were valid), and `dynamo_component_router_kv_hit_rate`, a histogram of the predicted cache hit rate of each routing decision.
 
-Removed events stay at zero here: each worker's cache holds about 200,000 tokens, and these experiments have used only a few thousand, so nothing needs to be evicted yet.
+Removed events stay at zero here: each worker's cache holds almost 5 million tokens, so nothing needs to be evicted. Notice also how few events there are compared with blocks: one event can carry many blocks.
 
 ```python
 for i, (name, ip) in enumerate(pods("worker")):
@@ -571,9 +594,9 @@ if hit_rate_count:
 
 The only change is the frontend's `DYN_ROUTER_MODE`. Generating a copy of the manifest with `sed` and showing the `diff` makes the change explicit, which is how you would review it in Git.
 
-When you apply it, the operator replaces **only the frontend pod** (about 15 seconds). The workers keep running, and so do their caches: notice that the workers' `AGE` doesn't change.
+When you apply it, the operator replaces **only the frontend pod** (about 15-20 seconds). The workers keep running, and so do their caches: notice that the workers' `AGE` doesn't change.
 
-The cell waits until the old frontend pod is completely gone, not just until the new one is ready. A pod that is shutting down stops accepting connections, but for a few seconds Kubernetes can still route a new request to it, and that request fails with `Connection refused`. (Production frontends avoid this with a short delay before shutdown, a *preStop hook*.)
+The cell waits until the **old** frontend pod has exited, not just until the new one is ready: while the old pod shuts down it refuses new connections, and for a moment Kubernetes can still send requests to it. (Production frontends avoid this with a short delay before shutdown, a *preStop hook*.)
 
 ```bash
 export NAMESPACE=${NAMESPACE:-dynamo}
@@ -584,14 +607,13 @@ echo "=== The only difference between the two manifests ==="
 diff artifacts/vllm-agg-router.yaml artifacts/vllm-agg-router-roundrobin.yaml
 echo ""
 
-OLD_FRONTEND=$(kubectl get pods -n $NAMESPACE -o name \
-    -l nvidia.com/dynamo-graph-deployment-name=vllm-agg-router,nvidia.com/dynamo-component-type=frontend)
 kubectl apply -f artifacts/vllm-agg-router-roundrobin.yaml -n $NAMESPACE
 sleep 5                                    # give the operator a moment to update the frontend's Deployment
 kubectl rollout status deployment/vllm-agg-router-frontend -n $NAMESPACE --timeout=180s
-kubectl wait --for=delete $OLD_FRONTEND -n $NAMESPACE --timeout=120s   # until the old frontend is gone
-for i in $(seq 1 30); do                   # wait until the new frontend has found the workers
-    curl -sf -m 5 http://$NODE_IP:30100/v1/models | grep -q Nemotron && break
+for i in $(seq 1 60); do                   # wait until the old frontend pod is gone and the new one answers
+    FRONTENDS=$(kubectl get pods -n $NAMESPACE --no-headers \
+        -l nvidia.com/dynamo-graph-deployment-name=vllm-agg-router,nvidia.com/dynamo-component-type=frontend | wc -l)
+    [ "$FRONTENDS" -eq 1 ] && curl -sf -m 5 http://$NODE_IP:30100/v1/models | grep -q Nemotron && break
     sleep 2
 done
 
@@ -618,14 +640,13 @@ run_experiment()
 export NAMESPACE=${NAMESPACE:-dynamo}
 NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
 
-OLD_FRONTEND=$(kubectl get pods -n $NAMESPACE -o name \
-    -l nvidia.com/dynamo-graph-deployment-name=vllm-agg-router,nvidia.com/dynamo-component-type=frontend)
 kubectl apply -f artifacts/vllm-agg-router.yaml -n $NAMESPACE
 sleep 5
 kubectl rollout status deployment/vllm-agg-router-frontend -n $NAMESPACE --timeout=180s
-kubectl wait --for=delete $OLD_FRONTEND -n $NAMESPACE --timeout=120s
-for i in $(seq 1 30); do
-    curl -sf -m 5 http://$NODE_IP:30100/v1/models | grep -q Nemotron && break
+for i in $(seq 1 60); do                   # wait until the old frontend pod is gone and the new one answers
+    FRONTENDS=$(kubectl get pods -n $NAMESPACE --no-headers \
+        -l nvidia.com/dynamo-graph-deployment-name=vllm-agg-router,nvidia.com/dynamo-component-type=frontend | wc -l)
+    [ "$FRONTENDS" -eq 1 ] && curl -sf -m 5 http://$NODE_IP:30100/v1/models | grep -q Nemotron && break
     sleep 2
 done
 MODE=$(kubectl get deployment vllm-agg-router-frontend -n $NAMESPACE -o jsonpath='{.spec.template.spec.containers[?(@.name=="main")].env[?(@.name=="DYN_ROUTER_MODE")].value}')
@@ -634,7 +655,182 @@ echo "✅ Frontend router mode: $MODE"
 
 ---
 
-## Section 6: KV Routing Under Load
+## Section 6: Questions About Pictures
+
+### Objectives
+- Find out what the KV-aware router can see of a request with a picture
+- Keep follow-up questions about the same picture on one worker with **session affinity**
+
+### Why Pictures Are Different
+
+In Lab 2 you measured that a picture is expensive the first time a worker sees it (the vision encoder alone took about 20 ms) and cheap when the worker has seen it recently. Prefix caching works for pictures too: a picture's KV cache is stored in blocks like any other tokens, so a follow-up question whose prompt starts with the *same* picture reuses them. A different picture can never match by accident, because vLLM computes the hashes of the blocks that hold a picture's tokens together with a hash of the picture's pixels.
+
+So follow-up questions about a picture should go to the worker that already has it. Can the KV router arrange that? Only if it can compute the same block hashes as the workers:
+- For **text**, that's easy: the frontend tokenizes the prompt itself, so it knows every token.
+- A **picture** is turned into tokens inside the worker, by vLLM, which decides how many tokens it becomes (up to 280 for Bolt) and hashes its pixels. For some models, Dynamo's frontend can do the same work itself (Dynamo calls this **multimodal KV routing**), but Dynamo 1.7.1 doesn't support it for Bolt. The router sees each picture as a single placeholder token, and nothing tells one picture from another.
+
+Let's see what that means in practice.
+
+### Step 1: The Picture Experiment (KV Mode)
+
+This experiment is like the one in Section 4, with pictures instead of documents: three of the sample pictures from Lab 1 (`resources/images`), three questions about each, interleaved. In each prompt the picture comes first and the question after it, so the picture is the shared prefix. As with the documents, each run starts its prompts with a new run ID, so the pictures' KV caches from earlier runs can't help.
+
+The cell defines two more helpers, which use the ones from Section 3, Step 1:
+- `ask_about_picture(run_id, picture, question, session)` sends one request with `max_tokens: 1` and returns the prompt tokens, the cached tokens and the time. If `session` is set, it adds the HTTP header `x-dynamo-session-id` (you'll need that in Step 3).
+- `run_picture_experiment(use_sessions)` sends the 9 requests and prints one line per request, like `run_experiment()`.
+
+**What to expect**
+- The first question about each picture misses: no worker has seen it yet.
+- The follow-up questions hit only if they happen to land on the same worker as the first question about their picture. The router sees no difference between the two workers, so it's a coin toss: expect around half of the 6 follow-ups to miss. Your count will differ from run to run.
+- Misses take noticeably longer than hits: a miss runs the vision encoder and computes all ~290 prompt tokens.
+
+```python
+import base64
+import os
+
+IMAGES = os.path.expanduser("~/dynamo-grove-brev/resources/images")
+PICTURES = ["shapes", "sign", "chart"]
+PICTURE_QUESTIONS = ["What colors do you see?", "How many objects are there?", "Describe the background."]
+
+
+def picture_url(name):
+    with open(os.path.join(IMAGES, name + ".png"), "rb") as f:
+        return "data:image/png;base64," + base64.b64encode(f.read()).decode()
+
+
+def ask_about_picture(run_id, picture, question, session=None):
+    """Send one request about a picture; return (prompt tokens, cached tokens, milliseconds)."""
+    content = [{"type": "text", "text": f"Run {run_id}."},     # new every run, like the documents' run ID
+               {"type": "image_url", "image_url": {"url": picture_url(picture)}},
+               {"type": "text", "text": question}]
+    headers = {"Content-Type": "application/json"}
+    if session:
+        headers["x-dynamo-session-id"] = session              # session affinity (Step 3)
+    body = {"model": MODEL, "max_tokens": 1, "temperature": 0, "messages": [{"role": "user", "content": content}]}
+    request = urllib.request.Request(API, data=json.dumps(body).encode(), headers=headers)
+    start = time.perf_counter()
+    with urllib.request.urlopen(request, timeout=60) as response:
+        answer = json.load(response)
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    usage = answer.get("usage") or {}
+    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+    return usage.get("prompt_tokens", 0), cached, elapsed_ms
+
+
+def run_picture_experiment(use_sessions):
+    run_id = uuid.uuid4().hex[:8]
+    workers = pods("worker")
+    print("Workers: " + ", ".join(f"worker-{i + 1} = {name}" for i, (name, _) in enumerate(workers)))
+    print()
+    print(f"{'#':>2}  {'picture':<8}{'question':<30}{'session':<17}{'served by':<11}{'prompt':>7}{'cached':>8}{'time':>8}")
+    first_worker, follow_up_misses, number = {}, 0, 0
+    for question in PICTURE_QUESTIONS:
+        for picture in PICTURES:                              # interleave the pictures, like the documents
+            session = f"{picture}-{run_id}" if use_sessions else None
+            before = {w: requests_served(ip) for w, ip in workers}
+            prompt, cached, ms = ask_about_picture(run_id, picture, question, session)
+            served = which_worker(workers, before)
+            hit = cached >= prompt / 2
+            number += 1
+            if picture in first_worker:
+                follow_up_misses += not hit
+            else:
+                first_worker[picture] = served
+            print(f"{number:>2}  {picture:<8}{question:<30}{session or '-':<17}{served:<11}{prompt:>7}{cached:>8}{ms:>6.0f}ms  "
+                  + ("✅ cache hit" if hit else "❌ miss"))
+    print()
+    print(f"Follow-up questions that missed the cache: {follow_up_misses} of 6")
+
+
+run_picture_experiment(use_sessions=False)
+```
+
+### Step 2: What the Router Saw
+
+The router's decisions from Section 4, Step 2 show the problem. Look at the last 9 decisions, the picture requests:
+- **cached blocks** is 0 for every request, even when the worker had the picture: the router's index has no way to match a picture's blocks.
+- The **cost** is tiny, a few blocks, although each prompt is about 290 tokens: to the router, each picture is a single token, so the prompt looks like 20 or 30 tokens.
+
+The frontend also logs why it couldn't do better, and the second part of the cell counts those messages:
+- When the frontend starts, it warns that Bolt *is not supported for MM-aware KV routing*. To count a picture's tokens the way the worker will, the frontend needs the model's image settings. It looks for them in a file named `preprocessor_config.json`, which Bolt doesn't have (Bolt keeps them in `processor_config.json`).
+- For every picture request, it warns that the *exact MM routing info* could not be built, and routes the request without it.
+
+```python
+router_decisions(last=9)
+
+print()
+frontend = pods("frontend")[0][0]
+logs = re.sub(r"\x1b\[[0-9;]*m", "", subprocess.run(["kubectl", "logs", frontend, "-n", NAMESPACE, "-c", "main"],
+                                                     capture_output=True, text=True).stdout)
+messages = {}
+for line in logs.splitlines():
+    if "mm_routing: " in line:
+        text = line.split("mm_routing: ", 1)[1].replace("mm-routing: ", "")
+        message = re.split(r" \(|;", text)[0]            # the message without its details in parentheses
+        messages[message] = messages.get(message, 0) + 1
+print("Frontend log messages about multimodal routing, since the frontend started:")
+for message, count in messages.items():
+    print(f"  {count:>3} × {message}")
+```
+
+### Step 3: Turn On Session Affinity
+
+If the router can't recognize the picture, the client can help: it knows which requests belong together (the same conversation, the same picture). With **session affinity**:
+1. The client adds an HTTP header with a **session ID** to every request of a conversation: `x-dynamo-session-id: <any string>`.
+2. The router routes the first request of a session as usual, by cost, and remembers which worker it chose.
+3. Every later request with the same session ID goes to the same worker, without a new cost calculation.
+4. The router forgets the session after it has been idle for a while: the **TTL** (time to live), here 600 seconds.
+
+It's off by default. The frontend setting `DYN_ROUTER_SESSION_AFFINITY_TTL_SECS` turns it on. As in Section 5, the change affects only the frontend: the operator replaces the frontend pod, and the workers and their caches keep running.
+
+```bash
+export NAMESPACE=${NAMESPACE:-dynamo}
+NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+
+# Copy the manifest, adding the setting right after DYN_ROUTER_MODE (the "a" command of sed appends lines)
+sed '/value: kv$/a\          - name: DYN_ROUTER_SESSION_AFFINITY_TTL_SECS\n            value: "600"' \
+    artifacts/vllm-agg-router.yaml > artifacts/vllm-agg-router-affinity.yaml
+echo "=== The only difference between the two manifests ==="
+diff artifacts/vllm-agg-router.yaml artifacts/vllm-agg-router-affinity.yaml
+echo ""
+
+kubectl apply -f artifacts/vllm-agg-router-affinity.yaml -n $NAMESPACE
+sleep 5                                    # give the operator a moment to update the frontend's Deployment
+kubectl rollout status deployment/vllm-agg-router-frontend -n $NAMESPACE --timeout=180s
+for i in $(seq 1 60); do                   # wait until the old frontend pod is gone and the new one answers
+    FRONTENDS=$(kubectl get pods -n $NAMESPACE --no-headers \
+        -l nvidia.com/dynamo-graph-deployment-name=vllm-agg-router,nvidia.com/dynamo-component-type=frontend | wc -l)
+    [ "$FRONTENDS" -eq 1 ] && curl -sf -m 5 http://$NODE_IP:30100/v1/models | grep -q Nemotron && break
+    sleep 2
+done
+
+TTL=$(kubectl get deployment vllm-agg-router-frontend -n $NAMESPACE -o jsonpath='{.spec.template.spec.containers[?(@.name=="main")].env[?(@.name=="DYN_ROUTER_SESSION_AFFINITY_TTL_SECS")].value}')
+echo ""
+[ -n "$TTL" ] && echo "✅ Session affinity is on (TTL ${TTL}s)" || echo "❌ Session affinity is not set: check the diff above"
+```
+
+### Step 4: The Picture Experiment with Sessions
+
+Now the same experiment, but each picture gets its own session ID (`shapes-<run>`, `sign-<run>`, `chart-<run>`), the way a chat application would give each conversation its own ID.
+
+**What to expect**: the 3 first questions still miss, but every follow-up question goes to the same worker as the first question about its picture: **0 of 6** follow-ups miss.
+
+```python
+run_picture_experiment(use_sessions=True)
+```
+
+The three misses are probably much faster than the misses in Step 1. Each run starts its prompts with a new run ID, so the prefix cache can't help, but the pictures are the same as in Step 1. A worker that encoded a picture then still has the vision encoder's output in vLLM's cache (Lab 2, Section 3, Step 6), so it only computes the ~290 prompt tokens again.
+
+**Session affinity versus KV-aware routing**
+- **It's a rule, not a cost calculation.** In the default `hard` mode, a session stays on its worker even if that worker is much busier than the others. `DYN_ROUTER_SESSION_AFFINITY_MODE=soft` turns the binding into a preference that the router may override.
+- **It needs the client's help.** The application has to send the header. Requests without it are routed exactly as before.
+- **It doesn't need to understand the request.** That's why it works for pictures here. It's also useful for long conversations and agents, where the client knows that the next request continues the same conversation.
+
+When Dynamo's multimodal KV routing supports a model, the router recognizes repeated pictures by itself and weighs them against load like any other cached blocks. Until then, session affinity is the practical way to keep a picture's follow-up questions together.
+
+---
+
+## Section 7: KV Routing Under Load
 
 ### Objectives
 - Watch the router in Grafana during a document Q&A load test
@@ -642,7 +838,7 @@ echo "✅ Frontend router mode: $MODE"
 
 ### Step 1: Run the Shared-Prefix Benchmark
 
-AIPerf's `prefix` mode simulates document Q&A: it creates 199 different "documents" of 2,000 tokens, and every request is one randomly chosen document plus a new 100-token question. 800 requests, 8 at a time, take about 5 minutes.
+AIPerf's `prefix` mode simulates document Q&A: it creates 199 different "documents" of 2,000 tokens, and every request is one randomly chosen document plus a new 100-token question. 800 requests, 8 at a time, take a little over a minute.
 
 In a JupyterLab terminal:
 
@@ -694,25 +890,27 @@ else:
 
 ### Why the Difference Is Small Under Load Here
 
-When we tested this lab, the `prefix` benchmark gave almost the same average TTFT with both routers: 177-188 ms with KV routing and 179-189 ms with round-robin, over two runs each. KV routing served 37-40% of all prompt tokens from cache, and round-robin 35%. Why so close, when the experiment in Section 4 showed twice as many misses with round-robin, and a miss took about 6 times as long as a hit?
+When we tested this lab, the `prefix` benchmark gave about the same average TTFT with KV routing and with round-robin (64-68 ms in our runs, with neither consistently ahead). KV routing served 54-55% of all prompt tokens from cache, and round-robin 53-54%. Why so close, when the experiment in Section 4 showed twice as many misses with round-robin?
 
-1. **The router balances load on purpose.** With 8 requests in flight, the workers are rarely equally busy. One extra running request on the cache-hot worker adds about 130 blocks to its decode cost (a 2,100-token request), which outweighs the ~125-block saving of the cache hit. The router then picks the colder worker. That is the cost formula working as designed: it trades some cache hits for balanced load and steadier inter-token latency. In our test, the two workers served 2,012 and 2,014 requests.
+1. **The router balances load on purpose.** With 8 requests in flight, the workers are rarely equally busy. One extra running request on the cache-hot worker adds about 130 blocks to its decode cost (a 2,100-token request), which outweighs the ~125-block saving of the cache hit. The router then picks the colder worker. That is the cost formula working as designed: it trades some cache hits for balanced load and steadier inter-token latency.
 2. **Only two workers.** Round-robin picks the worker that has the document cached half of the time just by chance. With 8 workers it would be 1 time in 8.
-3. **The documents don't fit in the cache.** Each worker can cache about 200,000 tokens. The benchmark's 199 documents add up to about 400,000 tokens, plus every request's question and answer. Even if the router kept each document on only one worker, both caches would overflow, so with either router the workers keep evicting documents before their next question arrives. And with 800 requests, each document is asked about only 4 times on average: about a quarter of all requests are first questions, which always miss.
-4. **What's left is smaller than the noise.** Under load, a hit took about 60 ms and a miss about 230 ms (the benchmark's minimum and median TTFT). A few extra percent of cached tokens therefore saves less than 10 ms on average, less than the difference between two runs with the same router (177 and 188 ms).
+3. **A small model.** Recomputing 2,000 tokens takes only about 50 ms on this GPU (in Section 4, a miss on a ~2,800-token document took about 95 ms and a hit about 22 ms), so a miss is cheap. Prefill work grows with the number of parameters the model computes with: Bolt computes with about 2 billion per token (its per-layer embeddings are table lookups, not matrix math), so for a 70-billion-parameter model the same miss needs about 35 times more computation.
+4. **Plenty of memory.** Each worker can cache almost 5 million tokens, thanks to Bolt's small KV cache (Lab 1, Section 5), so duplicate copies of the documents cost nothing here. When memory is tight, duplicates push out other useful cache entries.
 
-KV-aware routing pays off most with many workers, long shared prefixes (system prompts, documents, multi-turn chat, agents) and large models, whose misses are expensive: a 70-billion-parameter model needs about 9 times as much computation as this 8-billion-parameter one for the same miss. It also helps most when the shared prefixes fit in the workers' combined cache but not in each worker's own: then KV routing can keep each prefix on one worker, while round-robin makes every worker cache every prefix. **Always A/B-test with your own traffic**, as you did here. The balance between cache reuse and load is tunable with the router's policy parameters (`overlap_score_credit`, `prefill_load_scale`, `router_temperature`); see Dynamo's [router configuration and tuning guide](https://github.com/ai-dynamo/dynamo/blob/v1.7.1/docs/fern/pages/developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md).
+KV-aware routing pays off most with many workers, long shared prefixes (system prompts, documents, multi-turn chat, agents), large models, and caches that are under memory pressure. **Always A/B-test with your own traffic**, as you did here. The balance between cache reuse and load is tunable with the router's policy parameters (`overlap_score_credit`, `prefill_load_scale`, `router_temperature`); see Dynamo's [router configuration and tuning guide](https://github.com/ai-dynamo/dynamo/blob/v1.7.1/docs/fern/pages/developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md).
 
 ---
 
 ## Summary
 
 ### What You Learned
-- ✅ Prefix caching reuses the KV cache of an identical prompt beginning, in whole 16-token blocks, and the API reports it as `cached_tokens`
+- ✅ Prefix caching reuses the KV cache of an identical prompt beginning, in whole blocks (32 tokens for Bolt), and the API reports it as `cached_tokens`
+- ✅ With sliding-window layers, prefix caching also needs the right sliding-window blocks; `--prefix-cache-retention-interval 512` keeps them, so the first follow-up question hits
 - ✅ With several workers, the routing decision determines whether the cache gets used
 - ✅ Workers publish KV events; the router keeps a global prefix index and picks the worker with the lowest cost (prefill blocks still to compute + decode blocks held)
 - ✅ In Dynamo 1.7 this needs no NATS: events travel over the event plane, and discovery uses Kubernetes
 - ✅ Changing the router mode restarts only the frontend; the workers and their caches keep running
+- ✅ The router can only use what it can see: for Bolt in Dynamo 1.7.1 a picture is one placeholder token to the router, so session affinity (`x-dynamo-session-id`) is what keeps a picture's follow-up questions on one worker
 - ✅ Controlled experiments show the mechanism; load tests show the trade-offs. Measure both
 
 ### Choosing a Serving Setup
@@ -721,6 +919,7 @@ KV-aware routing pays off most with many workers, long shared prefixes (system p
 |-------|---------------|------------------|
 | Aggregated workers + round-robin | Prompts rarely share a prefix | Lab 3, Section 5 |
 | Aggregated workers + **KV-aware router** | Many requests share long prefixes: system prompts, documents, multi-turn chats, agents | Lab 3 |
+| KV-aware router + **session affinity** | Requests belong together in ways the router can't see, such as follow-up questions about a picture | Lab 3, Section 6 |
 | **Disaggregated** prefill and decode workers | Long prompts, strict latency targets at scale; size the prefill and decode pools separately | Lab 1 |
 | Disaggregated + KV-aware router | Both of the above: the router places prefill work where the cache is | Not covered |
 | + **Planner** (autoscaling) | Traffic changes over the day; scale prefill and decode workers to meet latency targets | Not covered |
@@ -737,6 +936,9 @@ KV-aware routing pays off most with many workers, long shared prefixes (system p
 | More misses than expected in KV mode | Other traffic was running at the same time (for example a benchmark), so the router balanced load | Run the experiment while no benchmark is running |
 | `router_decisions()` finds nothing | The frontend is in round-robin mode (it doesn't log costs) or restarted more than 10 minutes ago | Switch back to KV mode (Section 5, Step 3) and run the experiment again |
 | `rollout status` times out | The new frontend pod can't start | `kubectl describe pod -n dynamo -l nvidia.com/dynamo-component-type=frontend` |
+| The picture experiment fails with HTTP 400 or 500 | The workers were deployed without `--enable-multimodal` | Check the worker args in `artifacts/vllm-agg-router.yaml` (Section 2, Step 1) and apply it again |
+| Follow-up questions about a picture still miss with sessions | Session affinity isn't on, or the frontend restarted between the questions | Run Section 6, Step 3 again and check that it prints the TTL, then run Step 4 again |
+| The second question about a document misses (`cached 0`) | The workers were deployed without `--prefix-cache-retention-interval 512` | Check the worker args in `artifacts/vllm-agg-router.yaml` (Section 2, Step 1) and apply it again |
 
 ---
 

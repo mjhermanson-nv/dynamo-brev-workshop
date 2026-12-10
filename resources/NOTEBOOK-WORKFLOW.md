@@ -52,7 +52,10 @@ The YAML header at the top of each `.md` file holds the Jupytext settings. Keep 
 - **Write files to `artifacts/`** (gitignored), so students can open what the lab generated in the file browser.
 - **Explain before doing.** Every step says what it does and why, then shows the command, then says what to look for in the output.
 - **No secrets.** The labs need no NGC key and no Hugging Face token (the model is public). Never print a token.
-- **`python3 -c` in bash cells runs the system Python (3.10).** Don't put backslashes inside f-string braces there; that needs Python 3.12.
+- **`python3` in bash cells is the first one on the JupyterLab server's `PATH`.** On current Brev images that is the kernel's venv (Python 3.12); elsewhere it may be the system Python (3.10). Keep `python3 -c` snippets 3.10-compatible: no backslashes inside f-string braces.
+- **The kernel's venv has no pip.** Brev creates it with uv. Install packages with `~/.local/bin/uv pip install --python sys.executable <package>` (Lab 1 does this for `openai`), and command-line tools with `uv tool install` (Lab 1 does this for AIPerf, whose dependencies would otherwise downgrade JupyterLab's `pyzmq`).
+- **Programs started from Python cells print colors.** The kernel sets `FORCE_COLOR=1` and `CLICOLOR_FORCE=1`, so command output that a cell parses may contain ANSI escape codes. Turn colors off (`--color never` for uv) or strip them (`re.sub(r"\x1b\[[0-9;]*m", "", text)`, as Lab 3 does for pod logs).
+- **The kernel has no Pillow.** Send the bundled pictures in `resources/images/` as base64 data URLs; to make new pictures in a cell, write PNG bytes with `zlib` and `struct` (Lab 2, Section 3, Step 6).
 
 ## Testing
 

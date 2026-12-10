@@ -103,7 +103,7 @@ export RELEASE_VERSION="${RELEASE_VERSION:-1.7.1}"
 export NAMESPACE="${NAMESPACE:-dynamo}"
 export CACHE_PATH="${CACHE_PATH:-/data/huggingface-cache}"
 # Model and runtime image used by the labs; pre-fetched at the end of setup.
-export WORKSHOP_MODEL="${WORKSHOP_MODEL:-nvidia/Llama-3.1-Nemotron-Nano-8B-v1}"
+export WORKSHOP_MODEL="${WORKSHOP_MODEL:-nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16}"
 export DYNAMO_RUNTIME_IMAGE="${DYNAMO_RUNTIME_IMAGE:-nvcr.io/nvidia/ai-dynamo/vllm-runtime:${RELEASE_VERSION}}"
 
 echo "☸️  Setting up Kubernetes with Dynamo..."
@@ -407,6 +407,16 @@ step "Install Prometheus + Grafana"
 
 kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f -
 
+# An earlier run as root (Brev's on-create hook) can leave helm's config and cache owned by
+# root. A re-run as the Brev user then fails with "permission denied". Take them back first.
+if [ "$(id -u)" -ne 0 ]; then
+    for path in "$HOME/.config/helm" "$HOME/.cache/helm"; do
+        if [ -e "$path" ] && [ -n "$(find "$path" ! -user "$(id -un)" -print -quit 2>/dev/null)" ]; then
+            run sudo chown -R "$(id -un):$(id -gn)" "$path"
+        fi
+    done
+fi
+
 if helm repo list 2>/dev/null | grep -q prometheus-community; then
     skip "prometheus-community helm repo"
 else
@@ -422,7 +432,9 @@ else
     GRAFANA_ADMIN_PASSWORD="admin-$(date +%s)"
 fi
 
-cat <<'VALEOF' | sed "s/__GRAFANA_PASSWORD__/${GRAFANA_ADMIN_PASSWORD}/" >/tmp/kube-prometheus-stack-values.yaml
+# A fresh file per run: a fixed name in /tmp left by an earlier root run could not be overwritten.
+VALUES_FILE=$(mktemp /tmp/kube-prometheus-stack-values.XXXXXX)
+cat <<'VALEOF' | sed "s/__GRAFANA_PASSWORD__/${GRAFANA_ADMIN_PASSWORD}/" >"$VALUES_FILE"
 grafana:
   enabled: true
   adminPassword: "__GRAFANA_PASSWORD__"
@@ -461,7 +473,7 @@ RETRY_COUNT=0
 while [ "$RETRY_COUNT" -lt "$MAX_RETRIES" ]; do
     if helm upgrade --install kube-prometheus-stack prometheus-community/kube-prometheus-stack \
         -n monitoring \
-        -f /tmp/kube-prometheus-stack-values.yaml \
+        -f "$VALUES_FILE" \
         --wait \
         --timeout 10m; then
         echo -e "${GREEN}  ✓ kube-prometheus-stack installed/upgraded${NC}"
@@ -474,9 +486,24 @@ while [ "$RETRY_COUNT" -lt "$MAX_RETRIES" ]; do
         else
             echo -e "${RED}  ✗ Helm install failed after $MAX_RETRIES attempts${NC}"
             echo "    Retry manually with:"
-            echo "    helm upgrade --install kube-prometheus-stack prometheus-community/kube-prometheus-stack -n monitoring -f /tmp/kube-prometheus-stack-values.yaml --wait --timeout 10m"
+            echo "    helm upgrade --install kube-prometheus-stack prometheus-community/kube-prometheus-stack -n monitoring -f $VALUES_FILE --wait --timeout 10m"
             exit 1
         fi
+    fi
+done
+
+# When this script runs as root (HOME points at the Brev user), helm writes its repository
+# config and cache into the user's home as root, and wget its .wget-hsts. Give them back:
+# otherwise `helm fetch` in Lab 1 fails with "permission denied" on ~/.config/helm.
+HELM_PATHS=("$HOME/.config" "$HOME/.wget-hsts")
+if [ -L "$HOME/.cache" ]; then   # on some Brev images ~/.cache is a symlink to /ephemeral/cache
+    HELM_PATHS+=("$HOME/.cache/helm")
+else
+    HELM_PATHS+=("$HOME/.cache")
+fi
+for path in "${HELM_PATHS[@]}"; do
+    if [ -e "$path" ]; then
+        fix_owner "$path"
     fi
 done
 

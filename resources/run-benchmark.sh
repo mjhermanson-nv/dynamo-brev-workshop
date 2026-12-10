@@ -5,7 +5,7 @@
 # AIPerf draws a live dashboard in the terminal and keeps running for a few minutes.
 #
 # Usage:
-#   resources/run-benchmark.sh baseline   # 1 request at a time, 50 requests         (Lab 1)
+#   resources/run-benchmark.sh baseline   # 1 request at a time, 100 requests        (Lab 1)
 #   resources/run-benchmark.sh high       # 8 requests at a time, 200 requests       (Labs 1 and 2)
 #   resources/run-benchmark.sh rate       # 4 new requests per second, 200 requests  (optional)
 #   resources/run-benchmark.sh sustained  # 8 requests at a time for 2 minutes        (Lab 2: watch it in Grafana)
@@ -18,7 +18,7 @@ set -euo pipefail
 
 MODE="${1:-baseline}"
 NAMESPACE="${NAMESPACE:-dynamo}"
-MODEL="${MODEL:-nvidia/Llama-3.1-Nemotron-Nano-8B-v1}"
+MODEL="${MODEL:-nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16}"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="$REPO_DIR/artifacts/benchmarks/${MODE}-$(date +%Y%m%d-%H%M%S)"
 
@@ -30,8 +30,10 @@ if [ -z "$NODE_IP" ]; then
 fi
 FRONTEND_URL="http://$NODE_IP:30100"
 
+# Lab 1 installs AIPerf with `uv tool install`, which puts the aiperf command in ~/.local/bin.
+export PATH="$HOME/.local/bin:$PATH"
 if ! command -v aiperf &> /dev/null; then
-    echo "❌ aiperf is not installed. Run the 'Install AIPerf' cell in Lab 1, or: pip install aiperf==0.14.0"
+    echo "❌ aiperf is not installed. Run the 'Install AIPerf' cell in Lab 1 (Section 6, Step 1), or: uv tool install aiperf==0.14.0"
     exit 1
 fi
 
@@ -57,8 +59,8 @@ SEED="${SEED:-$(date +%s)}"
 
 case "$MODE" in
     baseline)
-        DESC="1 concurrent request, 50 requests: best-case latency for a single user"
-        ARGS=(--concurrency 1 --request-count 50 --isl 550 --osl 150)
+        DESC="1 concurrent request, 100 requests: best-case latency for a single user"
+        ARGS=(--concurrency 1 --request-count 100 --isl 550 --osl 150)
         ;;
     high)
         DESC="8 concurrent requests, 200 requests: how latency changes as users pile up"
@@ -70,7 +72,7 @@ case "$MODE" in
         ;;
     sustained)
         DESC="8 concurrent requests for 2 minutes: steady load to watch live in Grafana"
-        # 2,000 different prompts: far more than the ~250 requests sent in 2 minutes, so none repeats.
+        # 2,000 different prompts: more than the ~1,000 requests sent in 2 minutes, so none repeats.
         ARGS=(--concurrency 8 --benchmark-duration 120 --benchmark-grace-period 30
               --num-dataset-entries 2000 --isl 550 --osl 150)
         ;;
@@ -82,7 +84,7 @@ case "$MODE" in
     *)
         echo "Usage: $0 {baseline|high|rate|sustained|prefix}"
         echo ""
-        echo "  baseline  - 1 concurrent request, 50 requests"
+        echo "  baseline  - 1 concurrent request, 100 requests"
         echo "  high      - 8 concurrent requests, 200 requests"
         echo "  rate      - 4 requests/second, 200 requests"
         echo "  sustained - 8 concurrent requests for 2 minutes"
@@ -93,10 +95,12 @@ esac
 
 # Options shared by every mode:
 #   --endpoint-type chat --streaming : OpenAI chat API with token streaming (needed to measure TTFT/ITL)
-#   --isl / --osl                    : synthetic prompt length / response length, in tokens. --osl is the
-#                                      requested answer length; if the model ends an answer earlier, AIPerf logs
-#                                      an "OSL mismatch" warning. That's harmless: the summary reports the real
-#                                      lengths. (This model rarely stops early on AIPerf's random prompts.)
+#   --isl / --osl                    : synthetic prompt length / response length, in tokens. The model can end
+#                                      an answer before --osl tokens (here a few percent of them do); AIPerf then
+#                                      logs an "OSL mismatch" warning. That's expected: the summary reports the
+#                                      real lengths. (Forcing exact lengths with ignore_eos would make all 8
+#                                      requests of a run finish together and start their KV-cache transfers at
+#                                      the same moment, which is not what real traffic looks like.)
 #   --random-seed                    : which synthetic prompts are generated (see SEED above)
 COMMON=(--model "$MODEL" --url "$FRONTEND_URL" --endpoint-type chat --streaming
         --random-seed "$SEED" --artifact-dir "$OUT_DIR" --log-level warning)

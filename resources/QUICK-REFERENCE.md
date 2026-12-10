@@ -41,7 +41,7 @@ kubectl logs -n dynamo <pod> -f                         # follow one pod live (C
 curl -s http://$NODE_IP:30100/health
 curl -s http://$NODE_IP:30100/v1/models
 curl -s http://$NODE_IP:30100/v1/chat/completions -H 'Content-Type: application/json' -d '{
-  "model": "nvidia/Llama-3.1-Nemotron-Nano-8B-v1",
+  "model": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
   "messages": [{"role": "user", "content": "What is a KV cache? One sentence."}],
   "max_tokens": 60
 }'
