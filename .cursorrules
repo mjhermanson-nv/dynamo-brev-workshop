@@ -1,242 +1,82 @@
-# Dynamo Grove Workshop Project Rules
+# Dynamo on Brev Workshop: Project Rules
 
 ## Project Overview
-This is a workshop/tutorial repository for NVIDIA Dynamo and Grove distributed serving.
-Contains Jupyter notebooks (`.ipynb`) paired with markdown files (`.md`) for version control.
+Hands-on workshop for NVIDIA Dynamo 1.7.1 on a single Brev GPU instance (2 GPUs, MicroK8s).
+Three Jupyter labs, each written as Markdown (`.md`, the source) and generated into a notebook (`.ipynb`) with Jupytext.
+Audience: engineers new to LLM serving, often led by a solutions architect. Explain every step for a junior engineer.
 
 ## File Organization
-
-### Notebook Structure
-- **Lab 1**: `01-dynamo-deployment-guide.{md,ipynb}` - Basic Dynamo deployment on Kubernetes
-- **Lab 2**: `02-monitoring-and-observability.{md,ipynb}` - Grafana/Prometheus monitoring
-- **Lab 3**: `03-kv-aware-routing.{md,ipynb}` - KV-aware routing with data-parallel workers
-- **Resources**: `resources/` - Helper scripts, dashboards, benchmark configs
-- **Artifacts**: `artifacts/` - Benchmark results, logs (gitignored)
+- **Lab 1**: `01-dynamo-deployment-guide.{md,ipynb}`: install the Dynamo platform, deploy disaggregated serving (`vllm-disagg`: frontend + prefill + decode), call the API, benchmark with AIPerf
+- **Lab 2**: `02-monitoring-and-observability.{md,ipynb}`: Prometheus scraping (PodMonitors), PromQL in the notebook, official Dynamo Grafana dashboards, logs, an alerting rule. Monitors the Lab 1 deployment
+- **Lab 3**: `03-kv-aware-routing.{md,ipynb}`: deletes `vllm-disagg`, deploys `vllm-agg-router` (frontend + 2 aggregated workers) with `DYN_ROUTER_MODE=kv`, compares with round-robin
+- `oneshot.sh`: idempotent instance setup run by the Brev launchable (MicroK8s, GPU Operator, kube-prometheus-stack, Grafana port-forward, image/model pre-warm)
+- `resources/`: `run-benchmark.sh`, `sync-notebooks.sh`, `dashboards/*.json`, `QUICK-REFERENCE.md`, `NOTEBOOK-WORKFLOW.md`
+- `artifacts/`: everything the labs generate (manifests, charts, benchmark results). Gitignored
 
 ## Jupytext Workflow (CRITICAL)
+1. **Edit the `.md` file, never the `.ipynb`.** The notebook is regenerated from the markdown.
+2. Regenerate: `resources/sync-notebooks.sh` (all labs) or `resources/sync-notebooks.sh <file>.md`
+3. Commit `.md` and `.ipynb` together. Notebooks are committed without outputs.
+4. Fences: ```` ```bash ```` becomes a `%%bash` code cell, ```` ```python ```` a Python code cell, a plain ```` ``` ```` (or `yaml`/`text`) stays as read-only text in the markdown cell. Don't use other fence languages.
+5. Keep the Jupytext YAML header at the top of each `.md`.
 
-### Golden Rule: Markdown is Authoritative
-1. **Always edit the `.md` file, NOT the `.ipynb` file**
-2. Use `jupytext` to sync changes: `jupytext --to notebook <file>.md`
-3. Or use the sync script: `bash resources/sync-notebooks.sh <file>.md`
-
-### Why This Matters
-- Markdown files are git-friendly (no binary content, clean diffs)
-- Notebooks are generated from markdown
-- Changes to `.ipynb` will be overwritten when syncing from `.md`
-
-### Sync Commands
-```bash
-# Sync single file (markdown → notebook)
-jupytext --to notebook 01-dynamo-deployment-guide.md
-
-# Sync all files
-bash resources/sync-notebooks.sh
-
-# If you accidentally edited .ipynb, extract changes to .md first
-jupytext --to markdown 01-dynamo-deployment-guide.ipynb
-```
-
-## Code Cell Patterns
-
-### Bash Cells
-- Use `%%bash` magic for shell commands
-- **Always export environment variables** for subprocess access:
+## Cell Patterns
+### Bash cells
+- Every `%%bash` cell is a new shell. Set variables at the top of each cell with defaults:
   ```bash
-  export RELEASE_VERSION=${RELEASE_VERSION:-0.8.0}
+  export RELEASE_VERSION=${RELEASE_VERSION:-1.7.1}
   export NAMESPACE=${NAMESPACE:-dynamo}
-  export CACHE_PATH=${CACHE_PATH:-/data/huggingface-cache}
+  export MODEL=${MODEL:-nvidia/Llama-3.1-Nemotron-Nano-8B-v1}
   ```
-- Set defaults using `${VAR:-default}` pattern for resilience
-- Each cell is isolated - re-declare variables at cell start if needed
+- Get the node IP with: `kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}'`
+- Waits must have a timeout and print progress. End checks with `✅ ...` or `❌ ... (what to do)`.
+- `python3 -c` inside bash cells is the system Python 3.10: no backslashes inside f-string braces.
+- Make cells re-runnable: `kubectl create ... --dry-run=client -o yaml | kubectl apply -f -`, `helm upgrade --install`.
 
-### Python Cells
-- Use for interactive input (getpass for secrets)
-- Use `os.environ` to pass variables to bash cells:
-  ```python
-  os.environ['NGC_API_KEY'] = ngc_key
-  ```
+### Python cells
+- Kernel: Python 3.12 in `/home/ubuntu/.venv`. Prefer the standard library (`urllib`, `json`, `subprocess`); Lab 1 installs `aiperf` and `openai` with pip when needed.
+- Python cells in a lab share state; say so when a cell depends on an earlier one.
 
-### Common Variables
-- `RELEASE_VERSION`: Dynamo version (e.g., "0.8.0")
-- `NAMESPACE`: Kubernetes namespace (e.g., "dynamo")
-- `CACHE_PATH`: Model cache directory (e.g., "/data/huggingface-cache")
-- `NODE_IP`: Kubernetes node IP for service access
-- `NGC_API_KEY`: NVIDIA NGC registry authentication
-- `HF_TOKEN`: HuggingFace token for model downloads
+## Dynamo 1.7.1 Facts
+- Helm: one chart, `dynamo-platform` (no separate CRD chart), fetched from `https://helm.ngc.nvidia.com/nvidia/ai-dynamo/charts/dynamo-platform-${RELEASE_VERSION}.tgz`, installed as release `dynamo-platform` in namespace `dynamo`.
+- Runtime image: `nvcr.io/nvidia/ai-dynamo/vllm-runtime:${RELEASE_VERSION}`. Images and charts are public: **no NGC API key**.
+- No NATS or etcd: discovery uses Kubernetes (EndpointSlices + `DynamoWorkerMetadata` CRs); KV events travel over ZMQ.
+- Custom resource: `DynamoGraphDeployment` (`kubectl get dgd`). Component `type` values used: `frontend`, `prefill`, `decode`, `worker`.
+- Pod labels: `nvidia.com/dynamo-graph-deployment-name`, `nvidia.com/dynamo-component-type`, `nvidia.com/metrics-enabled`.
+- KV-aware routing: frontend env `DYN_ROUTER_MODE=kv`; workers need `--kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:20080","enable_kv_cache_events":true}'`. Router tuning belongs in `--router-policy-config` YAML (the `--router-kv-overlap-score-credit` / `--router-prefill-load-scale` flags are deprecated).
+- Lab 1's prefill and decode workers both use `--kv-cache-dtype fp8`: the KV cache crosses the pod network over NIXL (TCP, a few hundred MB/s here), and FP8 halves the bytes. Both workers must match. Lab 3's aggregated workers keep the default 16-bit KV cache.
+- Model: `nvidia/Llama-3.1-Nemotron-Nano-8B-v1`. The system message is its reasoning switch (`detailed thinking on` / `off`); put every other instruction in the user message. With no system message it answers directly.
+- Metrics: frontend `dynamo_frontend_*` on its HTTP port (NodePort 30100 `/metrics`); workers `dynamo_component_*` and `vllm:*` on pod port 9090 `/metrics`; router `dynamo_component_router_*` on the frontend.
 
-## Kubernetes Patterns
+## Environment Facts
+- Frontend NodePort: `vllm-frontend-nodeport` Service, port **30100** (same name in Labs 1 and 3, so `run-benchmark.sh` works for both)
+- Grafana: NodePort **31080**; systemd `grafana-portforward` serves it on host port **30080** for the Brev secure link. Anonymous Viewer (no editing, no Explore)
+- Prometheus: `kube-prometheus-stack-prometheus.monitoring:9090` (ClusterIP). Selects PodMonitors/PrometheusRules labeled `release=kube-prometheus-stack`
+- Grafana sidecar loads ConfigMaps labeled `grafana_dashboard=1` from any namespace
+- GPU metrics: DCGM exporter in `gpu-operator-resources`
+- Model cache: hostPath `/data/huggingface-cache`, pre-warmed by `oneshot.sh`
+- No secrets: the model is public, so the labs ask for no Hugging Face token and the pod specs have no `envFrom`
 
-### Resource Naming
-- Deployments: `{model}-{type}` (e.g., `vllm-disagg-router`)
-- Services: `{deployment}-frontend-nodeport`
-- Secrets: `hf-token-secret`, `ngc-secret`
-- Namespaces: User-specific (e.g., `dynamo`, `dynamo-system`)
-
-### Standard Commands
-```bash
-# Check pod status
-kubectl get pods -n $NAMESPACE
-
-# View logs
-kubectl logs -l component=Frontend -n $NAMESPACE --tail=50
-
-# Port forwarding
-kubectl port-forward svc/frontend-service 8000:8000 -n $NAMESPACE
-
-# Apply manifests
-kubectl apply -f manifest.yaml -n $NAMESPACE
-```
-
-### NodePort Pattern
-- Frontend services exposed on NodePort 30100
-- Grafana on NodePort 30080
-- Access via: `http://$NODE_IP:30100`
+## Benchmarks (`resources/run-benchmark.sh`)
+- Run in a terminal, never in a notebook cell.
+- `baseline`: 1 concurrent, 50 requests; `high`: 8 concurrent, 200; `rate`: 4 req/s, 200; `sustained`: 8 concurrent for 2 minutes; `prefix`: 8 concurrent, 800, 199 shared 2,000-token prefixes
+- Every run uses a new seed (new prompts): the workers' prefix caches would otherwise make repeated runs look faster. `SEED=<n>` repeats a run.
+- Results: `artifacts/benchmarks/<mode>-<timestamp>/profile_export_aiperf.json` + `run-info.json` (deployment, router mode)
 
 ## Version Control
-
-### Branch Strategy
-- Feature branches: `feature/dynamo-v{version}-updates`
-- Main branch: `main` or `master`
-- Always push to feature branch first
-
-### Commit Message Patterns
-- Fix messages: "Fix {component}: {brief description}"
-- Feature messages: "Add {feature} to {lab}"
-- Update messages: "Update {component} for v{version}"
-- Examples:
-  - ✅ "Fix RELEASE_VERSION variable: add export and set defaults in CRD/platform cells"
-  - ✅ "Update monitoring and observability notebook"
-  - ✅ "Add Grove distributed serving examples for v0.8.0"
-
-### Files to Stage Together
-- Always stage paired files: `.md` AND `.ipynb`
-- Example: `git add 01-dynamo-deployment-guide.{md,ipynb}`
-
-## Error Patterns and Fixes
-
-### Empty Variable Errors
-**Error**: `dynamo-crds-.tgz` (missing version)
-**Fix**: Add `export RELEASE_VERSION=${RELEASE_VERSION:-0.8.0}` at cell start
-
-### YAML Parse Errors
-**Error**: `error converting YAML to JSON: yaml: line X: mapping values are not allowed`
-**Cause**: Usually incorrect indentation or missing quotes in heredoc
-**Fix**: Check YAML heredoc syntax, ensure proper variable substitution
-
-### Notebook Sync Issues
-**Error**: Changes to `.ipynb` not appearing
-**Fix**: Edit the `.md` file instead, then run `jupytext --to notebook <file>.md`
+- Feature branches: `feature/dynamo-v{version}-updates`; open a PR to `main`. The Brev launchable uses `main`.
+- Commit messages: "Update {component} for v{version}", "Fix {component}: {description}", "Add {feature} to {lab}"
+- Stage paired files together: `git add 01-dynamo-deployment-guide.{md,ipynb}`
 
 ## Testing Checklist
+1. Regenerate notebooks; check cell types.
+2. On a fresh instance (`sudo bash oneshot.sh` completes), run Labs 1 → 2 → 3 in order, including the terminal benchmark steps.
+3. Scan executed notebooks for `❌`, `⚠️` and tracebacks; check that Grafana panels show data.
+4. Verify every claim in the text against real output (numbers, log lines, metric names).
 
-### After Making Changes
-1. ✅ Sync markdown to notebook: `jupytext --to notebook <file>.md`
-2. ✅ Verify bash cells have proper exports
-3. ✅ Check YAML manifests for syntax errors
-4. ✅ Test key commands work (kubectl, helm fetch)
-5. ✅ Commit both `.md` and `.ipynb` files
-6. ✅ Push to feature branch
-
-### Before Workshop
-1. ✅ Test complete workflow end-to-end
-2. ✅ Verify all URLs and versions are current
-3. ✅ Check that NodePort services are accessible
-4. ✅ Validate benchmark scripts work
-
-## Workshop-Specific Patterns
-
-### Lab Prerequisites
-- Lab 1: Clean Kubernetes cluster
-- Lab 2: Lab 1 deployment still running (for monitoring)
-- Lab 3: Platform installed (can cleanup Lab 1 deployment)
-
-### Cleanup Warnings
-- Add prominent warnings before destructive operations
-- Example: "⚠️ WARNING: DO NOT RUN THIS DURING THE WORKSHOP"
-- Explain dependencies between labs
-
-### Student Experience
-- Use emoji indicators: 🎓 ✅ ⚠️ 💡
-- Provide copy-paste commands
-- Show expected output examples
-- Include troubleshooting sections
-
-## AI-Perf Benchmarking
-
-### Pattern
-- Run in terminal (not notebook cells - can crash kernel)
-- Use helper script: `resources/run-benchmark.sh {baseline|high|rate}`
-- Save artifacts to `artifacts/` (gitignored)
-
-### Benchmark Types
-- `baseline`: Low concurrency (1 concurrent, 100 requests)
-- `high`: High concurrency (4 concurrent, 200 requests)
-- `rate`: Request rate (10 req/s, 200 requests)
-
-## Security Patterns
-
-### Secrets Handling
-- Use `getpass.getpass()` for interactive secret input
-- Store in environment: `os.environ['SECRET'] = value`
-- Create Kubernetes secrets: `kubectl create secret generic <name>`
-- Never commit secrets to git
-
-### NGC Registry
-- Username: `$oauthtoken`
-- Password: NGC API Key (from ngc.nvidia.com)
-- Login: `helm registry login nvcr.io`
-
-## Documentation Standards
-
-### Code Comments
-- Explain WHY, not WHAT
-- Document non-obvious patterns
-- Provide context for version-specific changes
-
-### Markdown Sections
-- Use clear hierarchy (##, ###)
-- Include prerequisites at section start
-- Provide both explanation and commands
-- Add "What You'll Learn" sections
-
-### Cell Instructions
-- Start with objective: "This cell will..."
-- Explain expected behavior
-- Note timing: "This may take 4-6 minutes..."
-
-## Tools and Commands Reference
-
-### Essential Tools
-- `jupytext`: Notebook/markdown sync
-- `kubectl`: Kubernetes CLI
-- `helm`: Kubernetes package manager
-- `aiperf`: Benchmarking tool
-
-### Helper Scripts
-- `resources/sync-notebooks.sh`: Sync all notebooks
-- `resources/run-benchmark.sh`: Run AI-Perf benchmarks
-- `oneshot.sh`: Complete cluster setup automation
-- `examples/deploy-example-model.sh`: Example deployment
-
-## Common Gotchas
-
-1. **Jupyter cells are isolated** - Each `%%bash` cell is a new shell
-2. **Variables must be exported** - Subprocesses don't inherit non-exported vars
-3. **Edit markdown, not notebooks** - Notebook edits will be overwritten
-4. **Stage both files** - Always commit `.md` and `.ipynb` together
-5. **Version consistency** - Use same version across all manifests
-6. **NodePort access** - Services need NodePort or port-forward to access externally
-
-## Version-Specific Notes
-
-### v0.8.0 Changes
-- K8s-native discovery (no NATS/etcd required for basic deployments)
-- TCP transport by default
-- Validation webhooks in CRDs
-- Simplified disaggregated serving configuration
-
-### Backward Compatibility
-- Keep examples for both v0.7.1 and v0.8.0
-- Note breaking changes clearly
-- Provide migration guidance
+## Writing Style
+- Explain what a step does and why before the command; say what to look for after it.
+- Define terms on first use (prefill, decode, KV cache, TTFT, ITL, PodMonitor...).
+- Use tables for comparisons, emoji sparingly (🎓 ✅ ❌ ⚠️ 💡).
+- Every lab ends with Troubleshooting, Summary and a Cleanup appendix.
+- Keep numbers honest: if a result depends on load or hardware, say so.

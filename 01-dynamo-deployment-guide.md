@@ -4,1326 +4,1042 @@ jupyter:
     cell_metadata_filter: -all
     formats: ipynb,md
     main_language: python
-    notebook_metadata_filter: jupytext,-kernelspec,-widgets,-language_info
+    notebook_metadata_filter: kernelspec,jupytext,-widgets,-language_info
     text_representation:
       extension: .md
       format_name: markdown
       format_version: '1.3'
       jupytext_version: 1.18.1
+  kernelspec:
+    display_name: Python 3 (ipykernel)
+    language: python
+    name: python3
 ---
 
-# Lab 1: Introduction and Kubernetes-Based Deployment
+# Lab 1: Deploy Disaggregated LLM Serving with NVIDIA Dynamo on Kubernetes
 
 ## Overview
 
-In this lab, you'll deploy a **disaggregated serving** model on Kubernetes using NVIDIA Dynamo. This architecture separates the inference workload into two specialized workers: one handles the initial prompt processing (prefill), and another generates the response tokens (decode). By splitting these tasks, each worker can be optimized for its specific job, leading to better GPU utilization and more predictable performance.
+In this lab you will take an empty Kubernetes cluster with two GPUs and turn it into an OpenAI-compatible LLM endpoint powered by **NVIDIA Dynamo 1.7.1**. The deployment uses **disaggregated serving**: one GPU only reads prompts (the *prefill* phase), the other GPU only writes answers (the *decode* phase), and Dynamo moves the model's working memory (the *KV cache*) between them.
 
-You'll deploy a small language model (Qwen 1.5B) that runs on a single node with 2 GPUs—one GPU for the prefill worker and one for the decode worker. After deployment, you'll test the model using OpenAI-compatible APIs (the same format as ChatGPT's API) and run performance benchmarks to measure response quality.
+```
+                       your curl / Python / AIPerf requests
+                                      │
+                                      ▼  http://<node-ip>:30100  (OpenAI-compatible API)
+                        ┌───────────────────────────┐
+                        │  Frontend (no GPU)        │  HTTP server, tokenizer, router
+                        └─────┬───────────────┬─────┘
+                  1. "prefill │               │ 3. "now generate
+                   this prompt"               │     the answer"
+                              ▼               ▼
+                 ┌──────────────────┐   ┌──────────────────┐
+                 │  Prefill worker  │   │  Decode worker   │
+                 │  vLLM on GPU 0   │──▶│  vLLM on GPU 1   │
+                 └──────────────────┘   └──────────────────┘
+                     2. KV cache is transferred GPU → GPU with NIXL
+```
 
-This is the foundation for understanding Dynamo's capabilities. In Lab 2, you'll add monitoring to observe what's happening inside your deployment. In Lab 3, you'll see a different architecture where multiple workers share their work more dynamically.
+**What you'll learn**
+- 🎓 The two phases of LLM inference (prefill and decode) and why Dynamo can split them across GPUs
+- 🎓 How a Kubernetes *operator* turns one high-level resource (a `DynamoGraphDeployment`) into pods and services
+- 🎓 How to install Dynamo with Helm, deploy a model, and expose it with a Kubernetes Service
+- 🎓 How to call the model with curl and with the OpenAI Python SDK
+- 🎓 How to prove that prefill and decode really ran on different GPUs
+- 🎓 How to load-test an LLM endpoint with AIPerf and read the results (TTFT, ITL, throughput)
 
-**Duration**: ~90 minutes
+**Duration**: ~75 minutes
+
+### How to use this notebook
+
+- Run the cells **in order**, top to bottom (select a cell and press **Shift+Enter**).
+- Cells that start with `%%bash` run as shell scripts. **Every bash cell is a brand-new shell**, so each cell sets the variables it needs (you will see `export NAMESPACE=${NAMESPACE:-dynamo}` a lot: it means "use `$NAMESPACE` if it is already set, otherwise `dynamo`").
+- Look for ✅ (success), ⚠️ (warning) and ❌ (something needs attention) in the output. A ❌ message always tells you what to check next, and the **Troubleshooting** section at the end has more help.
+- Some steps take a few minutes. A cell is still running while it shows `[*]` to its left.
 
 ---
 
-## Section 1: Environment Setup
+## Background: Five Ideas You Need for This Lab
+
+**1. Prefill and decode.** When you send a prompt to an LLM, two different kinds of work happen:
+- **Prefill**: the model reads the whole prompt at once. All prompt tokens are processed in parallel, so this phase is limited by the GPU's raw compute. It produces the first output token. Its duration is what you feel as **time to first token (TTFT)**.
+- **Decode**: the model writes the answer one token at a time. Each step is small, but it has to read the model weights and the KV cache from GPU memory every time, so this phase is limited by memory bandwidth. The time between tokens is the **inter-token latency (ITL)**.
+
+**2. The KV cache.** While reading the prompt, every layer of the model computes a *key* and a *value* vector for every token. These are stored in GPU memory as the **KV cache** and reused for every token the model generates, so the prompt never has to be re-read. The KV cache is the "working memory" of a request, and it can be large: for the model in this lab it is 128 KB per token (a key and a value × 32 layers × 8 key/value heads × 128 numbers × 2 bytes each), so a 4,000-token prompt needs about 500 MB. (This lab stores the KV cache with 8-bit numbers instead, which halves that; Section 3 explains why.)
+
+**3. Disaggregated serving.** On a normal ("aggregated") server, the same GPU interleaves prefill and decode work for many users, and a big prefill can stall everyone else's token stream. Dynamo can run them on **separate workers**: prefill workers process prompts, then hand the KV cache to decode workers, which stream out the answer. Each pool can then be sized and tuned for its own job. The KV cache handoff uses **NIXL** (the NVIDIA Inference Xfer Library), which picks the fastest path available (NVLink, RDMA networking, or plain TCP).
+
+**4. Kubernetes in one paragraph.** A **Pod** is one or more containers scheduled together on a machine. A **Deployment** keeps a desired number of identical pods running. A **Service** gives pods a stable network address (a `ClusterIP` service is reachable only inside the cluster; a `NodePort` service also opens a port on the machine itself). A **Secret** stores credentials, a **Job** runs a task to completion, and a **Namespace** is a folder that groups all of these. **Helm** installs packaged applications ("charts"). Kubernetes can be extended with **Custom Resource Definitions (CRDs)**, new object types, plus an **operator**: a controller that watches those objects and creates the real pods and services for you.
+
+**5. Dynamo's building blocks.**
+
+| Component | What it does | In this lab |
+|-----------|--------------|-------------|
+| **Frontend** | OpenAI-compatible HTTP server: tokenizes prompts, picks workers (routing), streams responses | 1 pod, no GPU |
+| **Worker** | Runs an inference engine (vLLM here; SGLang and TensorRT-LLM are also supported) | 1 prefill pod + 1 decode pod, 1 GPU each |
+| **Operator** | Watches `DynamoGraphDeployment` objects and creates the pods, services and configuration | Installed with Helm in Section 2 |
+| **Discovery** | How the frontend finds workers. In Dynamo 1.x this uses the Kubernetes API itself, so no etcd or NATS servers are needed | Automatic |
+
+---
+
+## Section 1: Check Your Environment
 
 ### Objectives
-- Verify Kubernetes access 
-- Install Dynamo dependencies
-- Set up prerequisites (kubectl, helm)
+- Confirm that `kubectl` can talk to the cluster and that Kubernetes can schedule both GPUs
+- Create the namespace that will hold everything you deploy in this workshop
 
-### Prerequisites
-Before starting, ensure you have:
-- ✅ Kubernetes cluster access (kubeconfig provided by instructor)
-- ✅ `kubectl` installed (version 1.24+) or `microk8s kubectl`
-- ✅ `helm` 3.x installed
-- ✅ HuggingFace token from [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens)
+### Step 1: Set the Lab Variables
 
-### Step 2: Set Configuration Variables
-
-Run this to set up your environment. The defaults work for most users:
-
+This cell prints the settings used throughout the lab. The defaults are correct for the workshop environment, so you normally don't need to change anything.
 
 ```bash
-# Set environment variables (these defaults work for most setups)
-export RELEASE_VERSION=${RELEASE_VERSION:-0.8.0}
-export NAMESPACE=${NAMESPACE:-dynamo}
-export CACHE_PATH=${CACHE_PATH:-/data/huggingface-cache}
+export RELEASE_VERSION=${RELEASE_VERSION:-1.7.1}             # Dynamo version (Helm chart and container images)
+export NAMESPACE=${NAMESPACE:-dynamo}                        # Kubernetes namespace for everything we create
+export CACHE_PATH=${CACHE_PATH:-/data/huggingface-cache}     # folder on this machine that caches model weights
+export MODEL=${MODEL:-nvidia/Llama-3.1-Nemotron-Nano-8B-v1}  # Hugging Face model we will serve
 
-# Get node IP
+# The node's internal IP address; services exposed with NodePort are reachable here.
 NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
 
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo "🎓 Lab 1: Environment Configuration"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "  Release Version:  $RELEASE_VERSION"
+echo "  Dynamo version:   $RELEASE_VERSION"
 echo "  Namespace:        $NAMESPACE"
-echo "  Cache Path:       $CACHE_PATH"
+echo "  Model:            $MODEL"
+echo "  Model cache:      $CACHE_PATH"
 echo "  Node IP:          $NODE_IP"
 echo ""
-echo "📌 Service Ports (after deployment):"
-echo "  Frontend API:     http://$NODE_IP:30100"
-echo "  Grafana:          http://$NODE_IP:30080"
-echo ""
-echo "💡 Note: Frontend will be accessible after deploying in Section 3"
+echo "  The model API will be at http://$NODE_IP:30100 after Section 3."
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 ```
 
-### Step 3: Verify Kubernetes Access
+### Step 2: Verify Cluster Access and GPUs
 
+Kubernetes doesn't use a GPU just because the machine has one. The **NVIDIA GPU Operator** (installed when this machine was set up) runs a *device plugin* that advertises each GPU to Kubernetes as an `nvidia.com/gpu` resource. A pod that asks for `nvidia.com/gpu: 1` is placed on a free GPU, and that GPU is reserved for it.
 
-```bash
-# Verify kubectl is installed and configured
-echo "=== kubectl version ==="
-kubectl version --client
-
-echo ""
-echo "=== Cluster info ==="
-kubectl cluster-info
-
-echo ""
-echo "=== GPU nodes ==="
-kubectl get nodes -o custom-columns=NAME:.metadata.name,GPUs:.status.capacity.nvidia\\.com/gpu
-```
-
-### Step 4: Set Up NGC Authentication
-
-To access NVIDIA's Dynamo container images, you need to authenticate with NGC.
-
-#### Get Your NGC API Key
-
-1. Go to [NGC](https://ngc.nvidia.com/)
-2. Sign in or create an account
-3. Click on your profile in the top right corner
-4. Select **"Setup"** → **"Generate API Key"**
-5. Copy your API key (it will only be shown once!)
-
-#### Set NGC API Key
-
-**Get your NGC API Key from [ngc.nvidia.com](https://ngc.nvidia.com/)** (Go to Profile > Setup > Generate API Key)
-
-```python
-import os
-import getpass
-
-# Get NGC API key from user
-print("Enter your NGC API Key from https://ngc.nvidia.com/")
-print("(Go to Profile > Setup > Generate API Key)")
-print("")
-NGC_API_KEY = getpass.getpass("NGC API Key: ")
-
-# Save it for later use (creating pull secrets)
-os.environ['NGC_API_KEY'] = NGC_API_KEY
-
-print("")
-print("✓ NGC API key saved")
-print("  You can now use it to login and create pull secrets")
-```
-
-#### Set HuggingFace Token
-
-**HuggingFace token is required to download models.** Get yours from [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) (Create a 'Read' token if you don't have one)
-
-```python
-import os
-import getpass
-
-# Get HuggingFace token from user
-print("Enter your HuggingFace Token from https://huggingface.co/settings/tokens")
-print("(Create a 'Read' token if you don't have one)")
-print("")
-HF_TOKEN = getpass.getpass("HF Token: ")
-
-# Save it for later use
-os.environ['HF_TOKEN'] = HF_TOKEN
-
-print("")
-print("✓ HuggingFace token saved to environment")
-print("  Available as $HF_TOKEN in bash cells")
-```
-
-#### Login to NGC Registry
+This cell checks both views: what the hardware has (`nvidia-smi`) and what Kubernetes can hand out (*allocatable*).
 
 ```bash
-# Login to NGC container registry
-echo "$NGC_API_KEY" | helm registry login nvcr.io --username '$oauthtoken' --password-stdin
+echo "=== Kubernetes node ==="
+kubectl get nodes -o wide
 
 echo ""
-echo "✓ NGC authentication complete"
-echo "  You can now pull Dynamo container images"
+echo "=== GPUs on this machine (nvidia-smi) ==="
+nvidia-smi --query-gpu=index,name,memory.total,memory.used --format=csv
+
+GPUS=$(kubectl get nodes -o jsonpath='{.items[0].status.allocatable.nvidia\.com/gpu}')
+echo ""
+echo "=== GPUs Kubernetes can schedule (allocatable nvidia.com/gpu) ==="
+echo "  ${GPUS:-0}"
+echo ""
+if [ "${GPUS:-0}" -ge 2 ]; then
+    echo "✅ Ready: Kubernetes can schedule ${GPUS} GPUs. This lab uses 2 (one prefill, one decode)."
+else
+    echo "❌ This lab needs 2 schedulable GPUs but Kubernetes reports ${GPUS:-0}."
+    echo "   The GPU operator may still be starting. Check: kubectl get pods -n gpu-operator-resources"
+    echo "   Wait a minute and run this cell again."
+fi
 ```
 
-### Step 5: Create Your Namespace
+### Step 3: Create the Namespace
+
+A **namespace** keeps everything from this workshop in one place, so it is easy to list and clean up.
+
+The command uses the pattern `kubectl create ... --dry-run=client -o yaml | kubectl apply -f -`: `create --dry-run` only *generates* the object, and `apply` creates it or updates it. That makes the cell safe to run more than once.
+
+> 💡 **No NGC API key needed.** Dynamo's container images (`nvcr.io/nvidia/ai-dynamo/...`) and Helm charts are public. With a private registry you would also create an image pull secret here.
+>
+> 💡 **No Hugging Face token needed either.** The model in this lab is public, so the workers can download it without logging in. A *gated* model (one whose Hugging Face page asks you to accept a license first, such as Meta's Llama models) needs an access token. You would store the token in a Kubernetes **Secret** and give it to the worker pods as the `HF_TOKEN` environment variable, by adding `envFrom` with a `secretRef` to their container spec.
 
 ```bash
-# Create the namespace
 export NAMESPACE=${NAMESPACE:-dynamo}
 
-kubectl create namespace $NAMESPACE 2>&1 | grep -v "AlreadyExists" || true
+kubectl create namespace $NAMESPACE --dry-run=client -o yaml | kubectl apply -f -
 
-# Verify namespace was created
 echo ""
-echo "Verifying namespace:"
 kubectl get namespace $NAMESPACE
 ```
 
-### Step 6: Create NGC Pull Secret
+---
 
-Create a Kubernetes secret so that pods can pull images from NGC.
-
-```bash
-# Get variables
-export NAMESPACE=${NAMESPACE:-dynamo}
-
-# Create NGC image pull secret
-kubectl create secret docker-registry ngc-secret \
-    --docker-server=nvcr.io \
-    --docker-username='$oauthtoken' \
-    --docker-password="$NGC_API_KEY" \
-    --namespace $NAMESPACE \
-    2>&1 | grep -v "AlreadyExists" || true
-
-# Verify secret was created
-echo ""
-echo "Verifying NGC secret:"
-kubectl get secret ngc-secret -n $NAMESPACE
-echo "✓ NGC pull secret created in namespace: $NAMESPACE"
-```
-
-### Step 7: Create HuggingFace Token Secret
-
-```bash
-# Get variables
-export NAMESPACE=${NAMESPACE:-dynamo}
-
-# Create HuggingFace token secret
-kubectl create secret generic hf-token-secret \
-    --from-literal=HF_TOKEN="$HF_TOKEN" \
-    --namespace $NAMESPACE \
-    2>&1 | grep -v "AlreadyExists" || true
-
-# Verify secret was created
-echo ""
-echo "Verifying HuggingFace secret:"
-kubectl get secret hf-token-secret -n $NAMESPACE
-echo "✓ HuggingFace token secret created"
-```
-
-## Section 2: Install Dynamo Platform
+## Section 2: Install the Dynamo Platform
 
 ### Objectives
-- Install Dynamo CRDs (Custom Resource Definitions) with validation webhooks
-- Install Dynamo platform (operator with K8s-native discovery)
-- Verify platform components are running
+- Understand what the Dynamo operator does
+- Install the Dynamo platform Helm chart and verify it
 
-### Architecture (v0.8.0 Simplified)
+### What Gets Installed
+
+The `dynamo-platform` Helm chart installs the **Dynamo operator** into your namespace. When it starts, the operator:
+1. Registers Dynamo's **custom resource types (CRDs)** with Kubernetes, most importantly `DynamoGraphDeployment` (short name `dgd`): one object that describes a whole inference graph (frontend + workers).
+2. Registers **admission webhooks**, which check your manifests and reject mistakes the moment you run `kubectl apply`, instead of letting pods fail later.
+3. **Watches** for `DynamoGraphDeployment` objects and creates the pods, services and configuration they describe (the *reconcile loop*).
 
 ```
-Client Request
-      ↓
-Frontend (OpenAI API + Disaggregated Router)
-      ↓
-Prefill Worker (GPU 0) → Processes prompt → Generates KV cache
-      ↓
-Decode Worker (GPU 1) → Uses KV cache → Generates tokens
-      ↓
-Response to Client
-
-Infrastructure:
-- Kubernetes EndpointSlices (service discovery)
-- TCP Transport (direct worker connections)
-- Dynamo Operator (manages deployments)
-- Validation Webhooks (catch errors early)
-
-Note: This basic deployment doesn't use NATS or etcd.
-      Lab 3 covers distributed deployments
+you: kubectl apply -f vllm-disagg.yaml        (1 DynamoGraphDeployment)
+                     │
+                     ▼
+            Dynamo operator   ── creates ──▶  Deployments, Pods, Services, ...
+     (keeps reality == your spec,             (3 pods in this lab)
+      forever: deleted pods come back)
 ```
 
-### Deployment Mode
+> 💡 **What changed in Dynamo 1.x?** Earlier releases needed a separate CRD chart and ran **etcd** (service discovery) and **NATS** (messaging) servers. In Dynamo 1.7 the operator installs its own CRDs, workers find each other through the Kubernetes API, and requests travel over direct TCP connections. etcd, NATS, Grove (multi-node gang scheduling) and the KAI scheduler are still available as chart options, but are off by default and not needed here.
 
-We're using the **recommended cluster-wide deployment** (default). According to the [official Dynamo documentation](https://github.com/ai-dynamo/dynamo/blob/main/deploy/helm/charts/platform/README.md):
+### Step 1: Download the Helm Chart
 
-- ✅ **Recommended**: One cluster-wide operator per cluster (default)
-- This is the standard deployment for single-node and production clusters
-- Install a **namespace-scoped Dynamo operator** that only manages resources in your namespace
-- The CRDs are cluster-wide and should already be installed (check first)
-
-### Step 1: Install Dynamo CRDs
-
-**Note:** CRDs are cluster-wide resources and only need to be installed **once per cluster**. This step checks if they exist and installs them if needed.
-
+`helm fetch` downloads the chart archive (`.tgz`) from NVIDIA's Helm repository into the `artifacts/` folder next to this notebook. Everything this lab generates goes there, so you can open those files in the JupyterLab file browser.
 
 ```bash
-# Set default RELEASE_VERSION if not already set
-export RELEASE_VERSION=${RELEASE_VERSION:-0.8.0}
+export RELEASE_VERSION=${RELEASE_VERSION:-1.7.1}
+mkdir -p artifacts
 
-# Check if CRDs already exist, install if not
-if kubectl get crd dynamographdeployments.nvidia.com &>/dev/null && \
-   kubectl get crd dynamocomponentdeployments.nvidia.com &>/dev/null; then
-    echo "✓ CRDs already installed"
-    kubectl get crd | grep nvidia.com
+helm fetch https://helm.ngc.nvidia.com/nvidia/ai-dynamo/charts/dynamo-platform-${RELEASE_VERSION}.tgz -d artifacts/
+
+echo ""
+echo "Downloaded:"
+ls -lh artifacts/dynamo-platform-${RELEASE_VERSION}.tgz
+echo ""
+helm show chart artifacts/dynamo-platform-${RELEASE_VERSION}.tgz | grep -E '^(name|version|appVersion|description):'
+```
+
+### Step 2: Choose the Chart Settings
+
+Helm charts are configured with a **values file**. We only change one thing from the defaults: we add a label so this cluster's Prometheus collects Dynamo's metrics.
+
+Why? The operator creates **PodMonitor** objects, which tell Prometheus *"scrape the `/metrics` endpoint of pods like these"*. The Prometheus installed on this machine only accepts monitors labeled `release: kube-prometheus-stack` (a common safety setting, so one Prometheus doesn't accidentally scrape another team's targets). You will use these metrics in Lab 2.
+
+```bash
+mkdir -p artifacts
+cat > artifacts/dynamo-values.yaml <<'EOF'
+# Values that differ from the dynamo-platform chart defaults.
+dynamo-operator:
+  dynamo:
+    metrics:
+      podMonitors:
+        # Label the PodMonitors for Dynamo frontends and workers so the
+        # kube-prometheus-stack Prometheus picks them up (see Lab 2).
+        labels:
+          release: kube-prometheus-stack
+  metricsService:
+    # Same label for the ServiceMonitor that scrapes the operator itself.
+    labels:
+      release: kube-prometheus-stack
+EOF
+
+echo "✅ Wrote artifacts/dynamo-values.yaml:"
+echo ""
+cat artifacts/dynamo-values.yaml
+```
+
+### Step 3: Install the Chart
+
+`helm upgrade --install` installs the chart the first time and upgrades it on later runs, so you can safely re-run this cell. `--wait` makes Helm wait until the operator is running before the cell finishes (usually under a minute).
+
+Before changing anything, the chart runs two short **preflight Jobs** (you may see them in `kubectl get pods` as `Completed`). They check that the upgrade path between versions is supported.
+
+```bash
+export RELEASE_VERSION=${RELEASE_VERSION:-1.7.1}
+export NAMESPACE=${NAMESPACE:-dynamo}
+
+helm upgrade --install dynamo-platform artifacts/dynamo-platform-${RELEASE_VERSION}.tgz \
+    --namespace $NAMESPACE --create-namespace \
+    --values artifacts/dynamo-values.yaml \
+    --wait --timeout 10m
+
+if [ $? -eq 0 ]; then
+    echo ""
+    echo "✅ Dynamo platform ${RELEASE_VERSION} installed in namespace '$NAMESPACE'"
 else
-    echo "Installing Dynamo CRDs v$RELEASE_VERSION..."
-    helm fetch https://helm.ngc.nvidia.com/nvidia/ai-dynamo/charts/dynamo-crds-$RELEASE_VERSION.tgz
-    helm install dynamo-crds dynamo-crds-$RELEASE_VERSION.tgz --namespace default
-    
     echo ""
-    echo "Verifying CRD installation:"
-    kubectl get crd | grep nvidia.com
-    echo ""
-    echo "✓ CRDs include validation webhooks for early error detection"
+    echo "❌ Helm install failed. Look at the error above, then: kubectl get pods -n $NAMESPACE"
 fi
 ```
 
-### Step 2: Install Dynamo Platform
+### Step 4: Verify the Platform
 
-**Simplified in v0.8.0:** NATS and etcd are now **optional**. Dynamo uses Kubernetes-native service discovery (EndpointSlices) and TCP transport by default, making deployment simpler and reducing infrastructure dependencies.
-
-
-```bash
-# Set defaults if not already set
-export RELEASE_VERSION=${RELEASE_VERSION:-0.8.0}
-export NAMESPACE=${NAMESPACE:-dynamo}
-
-echo "Using configuration:"
-echo "  RELEASE_VERSION: $RELEASE_VERSION"
-echo "  NAMESPACE: $NAMESPACE"
-echo ""
-
-# Download platform chart
-echo "Downloading Dynamo platform chart v$RELEASE_VERSION..."
-helm fetch https://helm.ngc.nvidia.com/nvidia/ai-dynamo/charts/dynamo-platform-$RELEASE_VERSION.tgz
-
-# Install Dynamo platform (namespace-scoped, K8s-native discovery)
-echo "Installing Dynamo platform in namespace: $NAMESPACE"
-echo "Using K8s-native discovery (no NATS/etcd required)"
-helm install dynamo-platform \
-    dynamo-platform-$RELEASE_VERSION.tgz \
-    --namespace $NAMESPACE \
-    --set dynamo-operator.namespaceRestriction.enabled=true
-
-echo ""
-echo "✓ Platform installation initiated"
-echo "  Discovery: Kubernetes EndpointSlices (native)"
-echo "  Transport: TCP (default in v0.8.0)"
-echo ""
-echo "Waiting for pods to be ready..."
-```
-
-### Step 3: Wait for Platform Pods to Be Ready
-
-Re-run the following cell until all pods report as "Running"
-
+Three checks:
+1. The **operator pod** is `Running`.
+2. The operator registered Dynamo's **CRDs** (new object types under `nvidia.com`).
+3. `kubectl explain` can describe the new `DynamoGraphDeployment` type, which means Kubernetes now understands it just like a built-in object.
 
 ```bash
 export NAMESPACE=${NAMESPACE:-dynamo}
 
-echo "Waiting for platform pods to be ready..."
+echo "=== Operator pod ==="
+kubectl get pods -n $NAMESPACE -l app.kubernetes.io/name=dynamo-operator
+
 echo ""
+echo "=== Dynamo custom resource types (CRDs) ==="
+kubectl get crd | grep -E 'NAME|dynamo'
 
-# Wait for pods to be ready (timeout after 5 minutes)
-TIMEOUT=300
-ELAPSED=0
-INTERVAL=5
+echo ""
+echo "=== kubectl explain: the 'components' list of a DynamoGraphDeployment ==="
+kubectl explain dynamographdeployment.spec.components --api-version=nvidia.com/v1beta1 | sed -n '1,25p'
 
-while [ $ELAPSED -lt $TIMEOUT ]; do
-    # Get pod status
-    NOT_READY=$(kubectl get pods -n $NAMESPACE --no-headers 2>/dev/null | grep -v "Running\|Completed" | wc -l)
-    TOTAL=$(kubectl get pods -n $NAMESPACE --no-headers 2>/dev/null | wc -l)
-    READY=$((TOTAL - NOT_READY))
-    
-    echo "[$ELAPSED s] Pods ready: $READY/$TOTAL"
-    kubectl get pods -n $NAMESPACE
-    
-    # Check if all pods are ready
-    if [ $NOT_READY -eq 0 ] && [ $TOTAL -gt 0 ]; then
-        echo ""
-        echo "✓ All platform pods are ready!"
-        break
-    fi
-    
+if kubectl get pods -n $NAMESPACE -l app.kubernetes.io/name=dynamo-operator --no-headers | grep -q Running; then
     echo ""
-    echo "Waiting for pods to be ready... (checking again in ${INTERVAL}s)"
+    echo "✅ The operator is running and Kubernetes knows about DynamoGraphDeployment"
+else
     echo ""
-    sleep $INTERVAL
-    ELAPSED=$((ELAPSED + INTERVAL))
-done
-
-if [ $ELAPSED -ge $TIMEOUT ]; then
-    echo "⚠️  Timeout waiting for pods to be ready"
-    echo "Please check pod status manually: kubectl get pods -n $NAMESPACE"
+    echo "❌ Operator not running yet. Run this cell again in 30 seconds, or check: kubectl describe pods -n $NAMESPACE"
 fi
 ```
 
-
-
-
+---
 
 ## Section 3: Deploy Your First Model with Disaggregated Serving
 
 ### Objectives
-- Understand disaggregated serving architecture
-- Configure and deploy a model using vLLM backend with separate prefill and decode workers
-- Use Kubernetes manifests to deploy Dynamo resources
+- Pre-download the model with a Kubernetes Job
+- Write and apply a `DynamoGraphDeployment` with one prefill worker and one decode worker
+- See what the operator built, then expose the API on port 30100
 
-### Available Backends
-In this lab, we'll use **vLLM** with disaggregated serving:
-- **vLLM**: High-throughput serving with PagedAttention
-- Model: `Qwen/Qwen2.5-1.5B-Instruct` (small, fast to download)
-- Architecture: Disaggregated serving with separate prefill and decode workers
+### Step 1: Download the Model Once with a Kubernetes Job
 
-**Other backends** (for exploration):
-- **SGLang**: Optimized for complex prompting and structured generation
-- **TensorRT-LLM**: Maximum performance on NVIDIA GPUs
+The model is NVIDIA's [**Llama-3.1-Nemotron-Nano-8B-v1**](https://huggingface.co/nvidia/Llama-3.1-Nemotron-Nano-8B-v1), an 8-billion-parameter model. NVIDIA built it from Meta's Llama 3.1 8B Instruct and trained it further for reasoning, chat, retrieval-augmented generation (RAG) and tool calling. It is public on Hugging Face, so no token is needed, and its license allows commercial use.
 
-### What is Disaggregated Serving?
+Both workers load the same model weights (about 16 GB) from a **shared cache folder on this machine** (`/data/huggingface-cache`), mounted into each pod with a `hostPath` volume. If both workers started with an empty cache, they would download the same files at the same time and fight over the cache's file locks; one of them would crash and restart. Downloading once, before the workers start, avoids that and makes their startup faster.
 
-Disaggregated serving separates the inference pipeline into specialized workers:
+A **Job** is the Kubernetes way to run a task to completion (unlike a Deployment, which keeps pods running forever). This Job uses the same Dynamo runtime image as the workers, which also means the large image (several GB) is downloaded now rather than later.
 
-**Prefill Worker** (GPU 0):
-- Processes input prompts (compute-intensive)
-- Converts tokens into KV cache
-- Passes KV cache to decode workers
-
-**Decode Worker** (GPU 1):
-- Generates output tokens (memory-intensive)
-- Uses KV cache from prefill worker
-- Produces the final response
-
-**Benefits:**
-- ✅ **Independent scaling**: Scale prefill and decode separately based on workload
-- ✅ **Resource optimization**: Each worker optimized for its specific task
-- ✅ **Better throughput**: Specialized workers can handle more requests
-
-**Architecture:**
-```
-Client Request
-    ↓
-Frontend (Router)
-    ↓
-Prefill Worker (GPU 0) → processes prompt → generates KV cache
-    ↓
-Decode Worker (GPU 1) → receives KV cache → generates tokens
-    ↓
-Response to Client
-```
-
-### Deployment Configuration
-
-We'll use a `DynamoGraphDeployment` resource that defines:
-- **Frontend**: OpenAI-compatible API endpoint with disaggregated routing
-- **VllmPrefillWorker**: 1 replica on GPU 0 for prompt processing
-- **VllmDecodeWorker**: 1 replica on GPU 1 for token generation
-
-### Step 1: Create Deployment Manifest
-
-We will create the `disagg_router.yaml` file dynamically with your specific configuration variables:
+> 💡 The machine setup script usually ran this same download already, in which case this step finishes in a few seconds. Otherwise allow 5-10 minutes.
 
 ```bash
-# Set defaults if not already set
-export RELEASE_VERSION=${RELEASE_VERSION:-0.8.0}
+export RELEASE_VERSION=${RELEASE_VERSION:-1.7.1}
+export NAMESPACE=${NAMESPACE:-dynamo}
 export CACHE_PATH=${CACHE_PATH:-/data/huggingface-cache}
+export MODEL=${MODEL:-nvidia/Llama-3.1-Nemotron-Nano-8B-v1}
+mkdir -p artifacts
 
-# Create the deployment YAML with environment variables
-cat <<EOF > disagg_router.yaml
-apiVersion: nvidia.com/v1alpha1
-kind: DynamoGraphDeployment
+cat > artifacts/model-cache-job.yaml <<EOF
+apiVersion: batch/v1
+kind: Job
 metadata:
-  name: vllm-disagg-router
+  name: model-cache-warmup
 spec:
-  services:
-    Frontend:
-      dynamoNamespace: vllm-disagg-router
-      componentType: frontend
-      replicas: 1
-      extraPodSpec:
-        mainContainer:
-          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:$RELEASE_VERSION
-      envs:
-        - name: DYN_ROUTER_MODE
-          value: disaggregated
-    VllmPrefillWorker:
-      envFromSecret: hf-token-secret
-      dynamoNamespace: vllm-disagg-router
-      componentType: worker
-      replicas: 1
-      resources:
-        limits:
-          gpu: "1"
-      envs:
-        - name: DYN_LOG
-          value: "info"
-      extraPodSpec:
-        volumes:
-        - name: local-model-cache
-          hostPath:
-            path: $CACHE_PATH
-            type: DirectoryOrCreate
-        mainContainer:
-          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:$RELEASE_VERSION
-          securityContext:
-            capabilities:
-              add:
-                - IPC_LOCK
-          volumeMounts:
-          - name: local-model-cache
-            mountPath: /root/.cache
-          workingDir: /workspace/components/backends/vllm
-          command:
-            - /bin/sh
-            - -c
-          args:
-            - python3 -m dynamo.vllm --model Qwen/Qwen2.5-1.5B-Instruct --tensor-parallel-size 1
-    VllmDecodeWorker:
-      envFromSecret: hf-token-secret
-      dynamoNamespace: vllm-disagg-router
-      componentType: worker
-      replicas: 1
-      resources:
-        limits:
-          gpu: "1"
-      envs:
-        - name: DYN_LOG
-          value: "info"
-      extraPodSpec:
-        volumes:
-        - name: local-model-cache
-          hostPath:
-            path: $CACHE_PATH
-            type: DirectoryOrCreate
-        mainContainer:
-          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:$RELEASE_VERSION
-          securityContext:
-            capabilities:
-              add:
-                - IPC_LOCK
-          volumeMounts:
-          - name: local-model-cache
-            mountPath: /root/.cache
-          workingDir: /workspace/components/backends/vllm
-          command:
-            - /bin/sh
-            - -c
-          args:
-            - python3 -m dynamo.vllm --model Qwen/Qwen2.5-1.5B-Instruct --tensor-parallel-size 1
+  backoffLimit: 3                       # retry up to 3 times (for example after a network hiccup)
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+      - name: download
+        image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:${RELEASE_VERSION}
+        command: ["python3", "-c"]
+        args:
+        - |
+          from huggingface_hub import snapshot_download
+          path = snapshot_download("${MODEL}")
+          print("Model files are in", path)
+        env:
+        - name: HF_HOME                 # where the Hugging Face libraries keep their cache
+          value: ${CACHE_PATH}
+        volumeMounts:
+        - name: hf-cache
+          mountPath: ${CACHE_PATH}
+      volumes:
+      - name: hf-cache
+        hostPath:                       # a folder on this machine, shared by every pod that mounts it
+          path: ${CACHE_PATH}
+          type: DirectoryOrCreate
 EOF
 
-echo "✓ Deployment manifest created: disagg_router.yaml"
-echo "  Using Image Version: $RELEASE_VERSION"
-echo "  Using Cache Path:    $CACHE_PATH"
-echo ""
-echo "Verify the configuration:"
-grep "image:" disagg_router.yaml
-```
-
-### Step 2: Deploy the Model
-
-
-```bash
-# Set defaults if not already set
-export NAMESPACE=${NAMESPACE:-dynamo}
-
-# Apply the deployment
-kubectl apply -f disagg_router.yaml --namespace $NAMESPACE
+kubectl delete job model-cache-warmup -n $NAMESPACE --ignore-not-found --wait=true
+kubectl apply -f artifacts/model-cache-job.yaml -n $NAMESPACE
 
 echo ""
-echo "✓ Deployment created. This will take 4-6 minutes for first run."
-echo "  - Pulling container images"
-echo "  - Downloading model from HuggingFace"
-echo "  - Loading model into GPU memory"
+echo "Waiting for the download Job (checking every 10 seconds)..."
+for i in $(seq 1 90); do
+    SUCCEEDED=$(kubectl get job model-cache-warmup -n $NAMESPACE -o jsonpath='{.status.succeeded}')
+    FAILED=$(kubectl get job model-cache-warmup -n $NAMESPACE -o jsonpath='{.status.failed}')
+    if [ "${SUCCEEDED:-0}" -ge 1 ]; then
+        echo ""
+        kubectl logs job/model-cache-warmup -n $NAMESPACE --tail=1
+        echo "✅ Model downloaded after ~$((i * 10))s"
+        break
+    fi
+    if [ "${FAILED:-0}" -ge 3 ]; then
+        echo "❌ The Job failed. Logs:"
+        kubectl logs job/model-cache-warmup -n $NAMESPACE --tail=20
+        break
+    fi
+    POD_STATUS=$(kubectl get pods -n $NAMESPACE -l job-name=model-cache-warmup --no-headers 2>/dev/null | awk '{print $3}' | tail -1)
+    echo "  [$((i * 10))s] pod status: ${POD_STATUS:-Pending}   (ContainerCreating = pulling the image)"
+    sleep 10
+done
+
+echo ""
+echo "=== Model cache on this machine ==="
+du -sh ${CACHE_PATH}/hub/models--* 2>/dev/null
 ```
 
-### Step 2b: Expose Frontend Service via NodePort
+### Step 2: Write the DynamoGraphDeployment
 
-**CRITICAL**: By default, the deployment is internal-only. We must expose it via a NodePort Service to access it on port `30100`.
+This manifest is the heart of the lab. Read it before running the cell. The important parts:
+
+| Field | Meaning |
+|-------|---------|
+| `apiVersion: nvidia.com/v1beta1`, `kind: DynamoGraphDeployment` | The custom resource type the operator watches |
+| `components:` | The pieces of the inference graph. Each one becomes a set of pods |
+| `type: frontend / prefill / decode` | The component's role. The operator uses it for labels, ports, health checks and discovery |
+| `replicas: 1` | How many pods of this component to run |
+| `podTemplate:` | A normal Kubernetes pod spec. The operator adds what Dynamo needs (ports, probes, environment) |
+| `image: .../vllm-runtime:1.7.1` | One image contains the frontend and the vLLM worker code |
+| `python3 -m dynamo.vllm --model ...` | Starts a Dynamo worker that wraps the vLLM engine |
+| `--kv-cache-dtype fp8` | Stores the KV cache as 8-bit floating-point numbers (**FP8**) instead of 16-bit ones: half the GPU memory per token, so twice as many tokens fit, and half the bytes NIXL has to move from the prefill worker to the decode worker. Both workers need the same setting, because the decode worker receives the prefill worker's KV cache byte for byte |
+| `--disaggregation-mode prefill` / `decode` | The only real difference between the two workers: which phase each one handles |
+| `--kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":...}'` | Tells vLLM to send (`kv_producer`) or receive (`kv_consumer`) KV caches through NIXL |
+| `nvidia.com/gpu: "1"` | Each worker gets exactly one dedicated GPU |
+| `HF_HOME` + `hostPath` volume | Both workers read the weights you just downloaded |
+
+Notice how little the **frontend** needs: just an image. The operator knows how to start a frontend, which port it listens on, and how to health-check it.
+
+```bash
+export RELEASE_VERSION=${RELEASE_VERSION:-1.7.1}
+export CACHE_PATH=${CACHE_PATH:-/data/huggingface-cache}
+export MODEL=${MODEL:-nvidia/Llama-3.1-Nemotron-Nano-8B-v1}
+mkdir -p artifacts
+
+cat > artifacts/vllm-disagg.yaml <<EOF
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: vllm-disagg
+spec:
+  components:
+  # ── Frontend: OpenAI-compatible HTTP API + router (no GPU) ─────────────────
+  - name: Frontend
+    type: frontend
+    replicas: 1
+    podTemplate:
+      spec:
+        containers:
+        - name: main
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:${RELEASE_VERSION}
+
+  # ── Prefill worker: reads prompts, builds the KV cache, sends it on ────────
+  - name: prefill
+    type: prefill
+    replicas: 1
+    podTemplate:
+      spec:
+        containers:
+        - name: main
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:${RELEASE_VERSION}
+          workingDir: /workspace/examples/backends/vllm
+          command: ["python3", "-m", "dynamo.vllm"]
+          args:
+          - --model
+          - ${MODEL}
+          - --kv-cache-dtype               # store the KV cache in FP8 (8 bits per number)
+          - fp8
+          - --disaggregation-mode
+          - prefill
+          - --kv-transfer-config
+          - '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
+          env:
+          - name: HF_HOME
+            value: ${CACHE_PATH}
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+          volumeMounts:
+          - name: hf-cache
+            mountPath: ${CACHE_PATH}
+        volumes:
+        - name: hf-cache
+          hostPath:
+            path: ${CACHE_PATH}
+            type: DirectoryOrCreate
+
+  # ── Decode worker: receives the KV cache, generates the answer ─────────────
+  - name: decode
+    type: decode
+    replicas: 1
+    podTemplate:
+      spec:
+        containers:
+        - name: main
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:${RELEASE_VERSION}
+          workingDir: /workspace/examples/backends/vllm
+          command: ["python3", "-m", "dynamo.vllm"]
+          args:
+          - --model
+          - ${MODEL}
+          - --kv-cache-dtype               # store the KV cache in FP8 (8 bits per number)
+          - fp8
+          - --disaggregation-mode
+          - decode
+          - --kv-transfer-config
+          - '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
+          env:
+          - name: HF_HOME
+            value: ${CACHE_PATH}
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+          volumeMounts:
+          - name: hf-cache
+            mountPath: ${CACHE_PATH}
+        volumes:
+        - name: hf-cache
+          hostPath:
+            path: ${CACHE_PATH}
+            type: DirectoryOrCreate
+EOF
+
+echo "✅ Wrote artifacts/vllm-disagg.yaml"
+echo "   Components: $(grep -E '^  - name:' artifacts/vllm-disagg.yaml | awk '{print $3}' | tr '\n' ' ')"
+echo "   Image:      nvcr.io/nvidia/ai-dynamo/vllm-runtime:${RELEASE_VERSION}"
+echo "   Model:      ${MODEL}"
+```
+
+### Step 3: Deploy and Watch It Start
+
+`kubectl apply` sends the manifest to Kubernetes. Within a second the operator notices the new `DynamoGraphDeployment` and creates three pods. Each worker then:
+1. starts the container (fast, because the image is already on this machine),
+2. loads the model weights onto its GPU (a few seconds),
+3. compiles and warms up the model with `torch.compile` and CUDA graphs (30-60 seconds),
+4. registers itself so the frontend can find it.
+
+The deployment is **Ready** when every pod passes its health check, usually 1-3 minutes after you apply it. The cell below prints progress every 15 seconds.
 
 ```bash
 export NAMESPACE=${NAMESPACE:-dynamo}
 
-# Create NodePort service to expose the frontend
-cat <<EOF | kubectl apply -f -
+kubectl apply -f artifacts/vllm-disagg.yaml -n $NAMESPACE
+echo ""
+
+START=$(date +%s)
+for i in $(seq 1 60); do
+    READY=$(kubectl get dgd vllm-disagg -n $NAMESPACE -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
+    ELAPSED=$(( $(date +%s) - START ))
+    if [ "$READY" = "True" ]; then
+        echo "✅ vllm-disagg is Ready after ${ELAPSED}s"
+        break
+    fi
+    echo "[${ELAPSED}s] waiting... (pods below; READY 0/1 means the model is still loading)"
+    kubectl get pods -n $NAMESPACE -l nvidia.com/dynamo-graph-deployment-name=vllm-disagg --no-headers 2>/dev/null | awk '{printf "    %-55s %-6s %s\n", $1, $2, $3}'
+    sleep 15
+done
+
+echo ""
+kubectl get dgd vllm-disagg -n $NAMESPACE
+if [ "$READY" != "True" ]; then
+    echo ""
+    echo "⚠️  Not ready after 15 minutes. See the Troubleshooting section at the end of this notebook."
+fi
+```
+
+### Step 4: Explore What the Operator Created
+
+You wrote **one** object. Let's see what the operator built from it. The `-L` flag adds a column for the label `nvidia.com/dynamo-component-type`, which the operator puts on every pod so you (and Services, and Prometheus) can select pods by role.
+
+What to notice:
+- **Pods**: one per component, with names derived from the deployment and component names.
+- **Services**: the operator created one per component. The frontend's service listens on port 8000 (HTTP API). Worker services expose port 9090, the *system port* used for health checks and metrics.
+- **DynamoWorkerMetadata**: one per worker. This is how workers announce themselves (their model and endpoints), and how the frontend discovers them through the Kubernetes API.
+- **GPUs**: each worker sees exactly one GPU, and they are different physical GPUs (compare the UUIDs).
+
+```bash
+export NAMESPACE=${NAMESPACE:-dynamo}
+
+echo "=== Pods (with their Dynamo role) ==="
+kubectl get pods -n $NAMESPACE -l nvidia.com/dynamo-graph-deployment-name=vllm-disagg -L nvidia.com/dynamo-component-type
+
+echo ""
+echo "=== Services created by the operator ==="
+kubectl get svc -n $NAMESPACE | grep -E 'NAME|vllm-disagg'
+
+echo ""
+echo "=== Worker registrations used for discovery ==="
+kubectl get dynamoworkermetadatas -n $NAMESPACE
+
+echo ""
+echo "=== Which GPU does each worker have? ==="
+for ROLE in prefill decode; do
+    POD=$(kubectl get pods -n $NAMESPACE -l nvidia.com/dynamo-component-type=$ROLE,nvidia.com/dynamo-graph-deployment-name=vllm-disagg -o jsonpath='{.items[0].metadata.name}')
+    GPU=$(kubectl exec -n $NAMESPACE $POD -c main -- nvidia-smi --query-gpu=name,uuid,memory.used --format=csv,noheader 2>/dev/null)
+    echo "  $ROLE: $GPU"
+done
+```
+
+### Step 5: Read the Worker Logs
+
+Logs are the first place to look when something is wrong, and they also show what a worker does at startup. This cell prints the most informative startup lines of the prefill worker:
+- `Model loading took X GiB`: GPU memory used by the weights (about 15 GiB for this 8-billion-parameter model: 2 bytes per parameter)
+- `torch.compile took X s` / `Graph capturing finished`: one-time warm-up optimizations
+- `GPU KV cache size: N tokens`: how many tokens of KV cache fit in the remaining GPU memory. This decides how many requests (and how long a context) the worker can handle at once.
+
+```bash
+export NAMESPACE=${NAMESPACE:-dynamo}
+POD=$(kubectl get pods -n $NAMESPACE -l nvidia.com/dynamo-component-type=prefill,nvidia.com/dynamo-graph-deployment-name=vllm-disagg -o jsonpath='{.items[0].metadata.name}')
+
+echo "=== Startup highlights from $POD ==="
+kubectl logs $POD -n $NAMESPACE -c main | sed 's/\x1b\[[0-9;]*m//g' \
+    | grep -E 'Initializing a V1 LLM engine|Model loading took|torch.compile took|Graph capturing finished|Available KV cache memory|GPU KV cache size' \
+    | sed -E 's/^\(EngineCore[^)]*\) //' | cut -c1-170
+
+echo ""
+echo "💡 To follow a pod's logs live, run this in a terminal:  kubectl logs -f $POD -n $NAMESPACE"
+```
+
+### Step 6: Expose the API with a NodePort Service
+
+The operator created a **ClusterIP** service for the frontend (`vllm-disagg-frontend`), which is reachable only from inside the cluster. To call the API from this machine we add a **NodePort** service, which opens port `30100` on the node and forwards it to the frontend pod's port `8000`.
+
+A Service finds its pods with a **label selector**: any pod with *all* of the listed labels receives traffic. Here we select pods whose role is `frontend` and that belong to the `vllm-disagg` deployment.
+
+```bash
+export NAMESPACE=${NAMESPACE:-dynamo}
+NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+mkdir -p artifacts
+
+cat > artifacts/frontend-nodeport.yaml <<EOF
 apiVersion: v1
 kind: Service
 metadata:
   name: vllm-frontend-nodeport
-  namespace: $NAMESPACE
 spec:
   type: NodePort
-  selector:
-    nvidia.com/dynamo-component: Frontend
-    nvidia.com/dynamo-graph-deployment-name: vllm-disagg-router
+  selector:                                   # send traffic to pods with BOTH labels
+    nvidia.com/dynamo-component-type: frontend
+    nvidia.com/dynamo-graph-deployment-name: vllm-disagg
   ports:
-  - port: 8000
-    targetPort: 8000
-    nodePort: 30100
-    protocol: TCP
-    name: http
+  - name: http
+    port: 8000          # the service's own port inside the cluster
+    targetPort: 8000    # the frontend container's port
+    nodePort: 30100     # the port opened on this machine
 EOF
 
+kubectl apply -f artifacts/frontend-nodeport.yaml -n $NAMESPACE
+
 echo ""
-echo "✓ Service exposed on NodePort 30100"
-echo "  Access URL: http://$NODE_IP:30100"
-echo ""
-echo "Note: The service will be accessible once the frontend pod is running."
+echo "=== The service and the pod it found (its 'endpoint') ==="
+kubectl get svc vllm-frontend-nodeport -n $NAMESPACE
+kubectl get endpointslices -n $NAMESPACE -l kubernetes.io/service-name=vllm-frontend-nodeport
+
+sleep 2
+if curl -sf -m 5 http://$NODE_IP:30100/health > /dev/null; then
+    echo ""
+    echo "✅ The model API is reachable at http://$NODE_IP:30100"
+else
+    echo ""
+    echo "⚠️  Not answering yet. Wait until the deployment is Ready (Step 3), then re-run this cell."
+fi
 ```
 
-### Step 3: Monitor Deployment Progress
+---
 
+## Section 4: Talk to Your Model
+
+### Objectives
+- Call the OpenAI-compatible API with curl, with and without streaming
+- See how sampling parameters change the output
+- Use the official OpenAI Python SDK against Dynamo
+
+Dynamo's frontend implements the same HTTP API as OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/completions`), so existing tools and SDKs work by changing only the base URL.
+
+### Step 1: Health and Model List
+
+- `/health` reports whether the frontend is up and has workers to send requests to.
+- `/v1/models` lists the models the frontend currently serves. Workers register their model when they start, so a model appears here only when at least one worker for it is ready.
+
+```bash
+NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+
+echo "=== GET /health ==="
+curl -s http://$NODE_IP:30100/health
+echo ""
+echo ""
+echo "=== GET /v1/models ==="
+curl -s http://$NODE_IP:30100/v1/models | python3 -m json.tool
+```
+
+### Step 2: A Chat Completion
+
+This is a normal OpenAI chat request: a list of `messages`, each with a `role` (`system`, `user` or `assistant`) and `content`. `max_tokens` caps the length of the answer.
+
+In the response, look at:
+- `choices[0].message.content`: the answer
+- `finish_reason`: `stop` means the model ended its answer by itself; `length` means it hit `max_tokens`
+- `usage`: how many tokens the prompt and the answer used. The prompt is longer than your message because the model's **chat template** wraps every message in special tokens (a role header such as `user`, and an end-of-message marker) and adds an empty system message.
+
+```bash
+NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+
+curl -s http://$NODE_IP:30100/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "nvidia/Llama-3.1-Nemotron-Nano-8B-v1",
+    "messages": [{"role": "user", "content": "In two sentences, what does a GPU do?"}],
+    "max_tokens": 100
+  }' | python3 -m json.tool
+```
+
+### Step 3: Streaming
+
+With `"stream": true` the server sends each token as soon as it is generated, using **Server-Sent Events**: every `data:` line is a small JSON chunk whose `delta.content` holds the next piece of text, and `data: [DONE]` ends the stream. Chat apps use streaming so users see the answer appear right after the **time to first token**, instead of waiting for the whole answer.
+
+```bash
+NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+
+curl -s -N http://$NODE_IP:30100/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "nvidia/Llama-3.1-Nemotron-Nano-8B-v1",
+    "messages": [{"role": "user", "content": "Write a haiku about Kubernetes."}],
+    "max_tokens": 40,
+    "stream": true
+  }'
+```
+
+### Step 4: Sampling Parameters
+
+At each step the model produces a probability for every possible next token, and **sampling parameters** decide how one is picked:
+- `temperature: 0`: always take the most likely token (deterministic; repeated runs give the same text)
+- higher `temperature` (for example `1.0`): sample more freely (more varied, more "creative")
+- `top_p: 0.9`: only sample from the most likely tokens that together make up 90% of the probability
+
+The cell sends the same prompt twice at each temperature. Compare the answers.
+
+```bash
+NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+
+ask() {  # $1 = temperature
+  curl -s http://$NODE_IP:30100/v1/chat/completions -H 'Content-Type: application/json' -d "{
+      \"model\": \"nvidia/Llama-3.1-Nemotron-Nano-8B-v1\",
+      \"messages\": [{\"role\": \"user\", \"content\": \"Suggest a name for a GPU-powered coffee shop. Reply with the name only.\"}],
+      \"temperature\": $1, \"top_p\": 0.9, \"max_tokens\": 15
+    }" | python3 -c 'import json,sys; print("   ", json.load(sys.stdin)["choices"][0]["message"]["content"].strip())'
+}
+
+echo "temperature 0.0 (deterministic):"; ask 0.0; ask 0.0
+echo ""
+echo "temperature 1.2 (creative):";      ask 1.2; ask 1.2
+```
+
+### Step 5: Use the OpenAI Python SDK
+
+Because Dynamo is OpenAI-compatible, the official `openai` Python package works by pointing `base_url` at your frontend. The API key can be any string: this lab's endpoint has no authentication. In production you would put an API gateway with authentication in front of the frontend.
+
+This model also has a **reasoning switch**, set with the system message:
+- `detailed thinking off`: answer directly. With no system message at all, as in the earlier requests, the model also answers directly, but its model card recommends always setting the switch.
+- `detailed thinking on`: *reason* step by step first, between `<think>` and `</think>`, then answer. That helps with problems that need several steps, but the reasoning can add hundreds or thousands of tokens to an answer.
+
+Any other instruction, such as "answer with the amount only", goes in the user message. The model card also recommends different sampling settings for the two modes: greedy decoding (`temperature=0`) with reasoning off, and `temperature=0.6` with `top_p=0.95` with reasoning on.
+
+The cell asks a classic trick question twice, once with each setting, and prints how many tokens the model generated, how long it took, the start of its reasoning (if any) and its answer (just the beginning and the end, if the answer is long). The second request takes 10-30 seconds.
+
+```python
+import subprocess
+import sys
+import time
+
+try:
+    from openai import OpenAI
+except ImportError:
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "openai"], check=True)
+    from openai import OpenAI
+
+node_ip = subprocess.run(
+    ["kubectl", "get", "nodes", "-o", "jsonpath={.items[0].status.addresses[?(@.type=='InternalIP')].address}"],
+    capture_output=True, text=True, check=True,
+).stdout.strip()
+
+client = OpenAI(base_url=f"http://{node_ip}:30100/v1", api_key="not-needed")
+
+
+def ask(question, thinking):
+    """Ask one question with the reasoning switch set to "on" or "off", and print what came back."""
+    if thinking == "on":
+        sampling = {"temperature": 0.6, "top_p": 0.95}   # the model card's settings for reasoning
+    else:
+        sampling = {"temperature": 0}                    # greedy: always the most likely token
+    start = time.time()
+    response = client.chat.completions.create(
+        model="nvidia/Llama-3.1-Nemotron-Nano-8B-v1",
+        messages=[
+            {"role": "system", "content": f"detailed thinking {thinking}"},
+            {"role": "user", "content": question},
+        ],
+        max_tokens=3000,
+        **sampling,
+    )
+    seconds = time.time() - start
+    reasoning, _, answer = response.choices[0].message.content.rpartition("</think>")
+    reasoning = reasoning.replace("<think>", "").strip()   # empty when the model answered directly
+    print(f"detailed thinking {thinking}: {response.usage.completion_tokens} tokens in {seconds:.1f} s")
+    if reasoning:
+        print(f"   reasoning: {' '.join(reasoning.split())[:200]} ...")
+    answer = " ".join(answer.split())
+    if len(answer) > 400:   # a long answer: show its start and its end, where the final result usually is
+        answer = answer[:150] + " ... " + answer[-250:]
+    print(f"   answer:    {answer}")
+
+
+QUESTION = ("A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. "
+            "How much does the ball cost? Answer with the amount only.")
+print(f"Question: {QUESTION}\n")
+ask(QUESTION, "off")
+print("")
+ask(QUESTION, "on")
+```
+
+The correct answer is **\$0.05**: the bat then costs \$1.05, and \$1.05 + \$0.05 = \$1.10. Without reasoning, the model most likely answered **\$0.10**, the intuitive but wrong answer, in a fraction of a second. With reasoning, it worked through the arithmetic first and got it right (`\boxed{...}` is notation that math-trained models use to mark a final answer). Sometimes it also writes out its calculation after the reasoning, despite "amount only"; the final amount is then at the end. But it generated hundreds of tokens to get there, so that one request took far longer and used far more GPU time than a direct answer. That trade-off is why reasoning is a switch: applications turn it on only for questions that need it.
+
+> 🎓 **Try it**: run the cell again. With reasoning on, the model samples (`temperature=0.6`), so its reasoning, its length and sometimes its answer change from run to run. Then try another classic: `QUESTION = "Sally has 3 brothers. Each of her brothers has 2 sisters. How many sisters does Sally have? Answer with the number only."` (the answer is 1).
+
+---
+
+## Section 5: See Disaggregation Happen
+
+### Objectives
+- Follow a single request through the frontend, prefill and decode logs
+- Use worker metrics to confirm that both GPUs worked on every request and that KV cache moved between them
+
+So far you have only seen the frontend answer. Let's prove that two GPUs shared the work.
+
+### Step 1: Follow One Request Through the System
+
+Every request gets an ID. The frontend returns it in the response (`"id": "chatcmpl-<request-id>"`) and every component writes it in its logs. The cell sends one request, searches each pod's logs for that ID, and prints each matching line as *time (with milliseconds), event, and the most useful fields*:
+- **frontend**: `request received`, then two `route request completed` lines: the first when the **prefill** worker finished, the second when the **decode** worker finished. Each names the worker it used (`worker_id`). The final `request completed` line is a summary of the whole request: total time (`elapsed_ms`), token counts, time to first token (`ttft_ms`), average inter-token latency (`avg_itl_ms`), and which prefill and decode workers served it.
+- **prefill**: received the request and completed it after only about 30 milliseconds: it only computes the KV cache of the prompt and the first token.
+- **decode**: received the request right after prefill finished, pulled the KV cache from the prefill GPU with NIXL (not logged per request; Step 2 shows it in the metrics), generated the rest of the answer, and completed.
+
+The workers' `instance_id` is the same number as the frontend's `worker_id`: that's how you match the lines up. `router_mode=RoundRobin` is the frontend's default way to pick a worker; with one worker of each kind there is nothing to choose yet. Lab 3 switches on the KV-aware router.
+
+```bash
+export NAMESPACE=${NAMESPACE:-dynamo}
+NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+
+RESPONSE=$(curl -s http://$NODE_IP:30100/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "nvidia/Llama-3.1-Nemotron-Nano-8B-v1", "messages": [{"role": "user", "content": "Name three primary colors."}], "max_tokens": 30}')
+REQUEST_ID=$(echo "$RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"].split("-", 1)[1])')
+echo "Answer:     $(echo "$RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])')"
+echo "Request ID: $REQUEST_ID"
+sleep 2
+
+# Print each log line as: time (HH:MM:SS.milliseconds), event, and the fields worth reading
+summarize() {
+    while read -r line; do
+        TIME=$(echo "$line" | cut -c12-23)
+        EVENT=$(echo "$line" | grep -o -E 'route request completed|request received|request completed' | head -1)
+        FIELDS=$(echo "$line" | grep -o -E '\b(router_mode|worker_id|instance_id|elapsed_ms|input_tokens|output_tokens|ttft_ms|avg_itl_ms|prefill_worker_id|decode_worker_id)=[^ ]+' | tr '\n' ' ')
+        printf "  %s  %-24s %s\n" "$TIME" "$EVENT" "$FIELDS"
+    done
+}
+
+for ROLE in frontend prefill decode; do
+    POD=$(kubectl get pods -n $NAMESPACE -l nvidia.com/dynamo-component-type=$ROLE,nvidia.com/dynamo-graph-deployment-name=vllm-disagg -o jsonpath='{.items[0].metadata.name}')
+    echo ""
+    echo "━━ $ROLE: $POD ━━"
+    kubectl logs $POD -n $NAMESPACE -c main --since=5m | sed 's/\x1b\[[0-9;]*m//g' | grep "$REQUEST_ID" | summarize
+done
+```
+
+### Step 2: Read the Workers' Metrics
+
+Every worker publishes counters on its **system port** (9090) at `/metrics`, in the Prometheus text format that Lab 2 builds on. Two of them prove disaggregation:
+- `dynamo_component_requests_total{dynamo_endpoint="generate"}`: requests handled by this worker. Prefill and decode should have handled the **same** number of requests, because every request visits both.
+- `vllm:nixl_xfer_time_seconds` and `vllm:nixl_bytes_transferred`: KV-cache transfers done with NIXL (count, total bytes, total time). The decode worker pulls the KV cache from the prefill worker, so the transfers appear on the decode side.
+
+> 💡 Pod IPs (`10.1.x.x`) are reachable from this machine because the notebook runs on the Kubernetes node itself.
 
 ```bash
 export NAMESPACE=${NAMESPACE:-dynamo}
 
-echo "Expected pods:"
-echo "  - vllm-disagg-router-frontend-xxxxx     (Frontend)"
-echo "  - vllm-disagg-router-vllmprefillworker-xxxxx (Prefill Worker on GPU 0)"
-echo "  - vllm-disagg-router-vllmdecodeworker-xxxxx  (Decode Worker on GPU 1)"
-echo ""
-echo "Waiting for deployment pods to be ready (this may take 4-6 minutes for first run)..."
-echo ""
+metric() {  # $1 = metrics text, $2 = regex for the metric line; prints the sum of matching values
+  echo "$1" | grep -E "$2" | awk '{s += $NF} END {printf "%.0f", s}'
+}
 
-# Wait for pods to be ready (timeout after 10 minutes for model download)
-TIMEOUT=600
-ELAPSED=0
-INTERVAL=10
-
-while [ $ELAPSED -lt $TIMEOUT ]; do
-    # Get vllm pod status
-    VLLM_PODS=$(kubectl get pods -n $NAMESPACE 2>/dev/null | grep vllm || true)
-    NOT_READY=$(echo "$VLLM_PODS" | grep -v "1/1.*Running" | grep -v "^$" | wc -l)
-    TOTAL=$(echo "$VLLM_PODS" | grep -v "^$" | wc -l)
-    READY=$((TOTAL - NOT_READY))
-    
-    echo "[$ELAPSED s] VLLM Pods ready: $READY/$TOTAL"
-    kubectl get pods -n $NAMESPACE | grep -E '(NAME|vllm)'
-    
-    # Check if all vllm pods are ready
-    if [ $NOT_READY -eq 0 ] && [ $TOTAL -ge 3 ]; then
-        echo ""
-        echo "✓ All deployment pods are ready!"
-        echo ""
-        echo "DynamoGraphDeployment status:"
-        kubectl get dynamographdeployment -n $NAMESPACE
-        break
-    fi
-    
-    echo ""
-    echo "Waiting for pods to be ready... (checking again in ${INTERVAL}s)"
-    echo "💡 Tip: Model download happens on first run and may take 3-5 minutes"
-    echo ""
-    sleep $INTERVAL
-    ELAPSED=$((ELAPSED + INTERVAL))
+for ROLE in prefill decode; do
+    POD_IP=$(kubectl get pods -n $NAMESPACE -l nvidia.com/dynamo-component-type=$ROLE,nvidia.com/dynamo-graph-deployment-name=vllm-disagg -o jsonpath='{.items[0].status.podIP}')
+    M=$(curl -s http://$POD_IP:9090/metrics)
+    REQS=$(metric "$M" '^dynamo_component_requests_total\{.*dynamo_endpoint="generate"')
+    XFERS=$(metric "$M" '^vllm:nixl_xfer_time_seconds_count')
+    BYTES=$(metric "$M" '^vllm:nixl_bytes_transferred_sum')
+    XFER_MS=$(echo "$M" | grep -E '^vllm:nixl_xfer_time_seconds_sum' | awk '{s += $NF} END {printf "%.1f", s * 1000}')
+    MB=$(awk -v b="$BYTES" 'BEGIN {printf "%.1f", b / 1e6}')
+    PER_TRANSFER=$(awk -v n="$XFERS" -v b="$BYTES" -v ms="$XFER_MS" 'BEGIN {if (n > 0) printf "%.2f MB in %.1f ms", b / n / 1e6, ms / n; else printf "-"}')
+    printf "%-8s requests handled: %-4s NIXL transfers: %-4s KV cache moved: %6s MB   average transfer: %s\n" \
+        "$ROLE" "$REQS" "$XFERS" "$MB" "$PER_TRANSFER"
 done
 
-if [ $ELAPSED -ge $TIMEOUT ]; then
-    echo "⚠️  Timeout waiting for pods to be ready"
-    echo "Check logs: kubectl logs -l component=VllmPrefillWorker -n $NAMESPACE --tail=50"
-fi
+echo ""
+echo "💡 Both workers handled the same requests: prefill built each KV cache, decode received it and generated the answer."
 ```
 
-### Step 4: View Worker Logs (Optional)
+> 🎓 **Is disaggregation faster here?** Not necessarily, and that's an important lesson. On this single machine the two worker pods exchange the KV cache over the pod network, which moves only a few hundred MB per second. The short prompts you have sent so far have small KV caches that move quickly. The benchmarks in the next section use ~550-token prompts: with the FP8 KV cache, the KV cache of each one is about 38 MB, and moving it takes about 140 ms, while the prefill computation itself takes only about 50 ms. So most of the time to first token you'll measure is spent moving the KV cache from one pod to the other. That's why this lab stores the KV cache in FP8: when we tested with the default 16-bit KV cache (75 MB per prompt), the time to first token was about 1.6 times as long with one user (384 ms instead of 245 ms) and 2.3 times as long with 8 users (1.6 s instead of 0.7 s). Disaggregation pays off at scale: with large models, long prompts and many users, keeping big prefills from interrupting token generation (and sizing the prefill and decode pools separately) improves throughput and latency consistency. In production, NIXL moves the KV cache over NVLink or RDMA networking, which is much faster. In Lab 3 you'll run the same model *aggregated* and can compare the numbers.
 
-While waiting for the deployment, you can watch the model loading progress in both workers.
+---
 
-**Note**: In disaggregated serving, both the prefill and decode workers load the model separately.
-
-
-```bash
-export NAMESPACE=${NAMESPACE:-dynamo}
-
-# Get logs from worker pods
-PREFILL_POD=$(kubectl get pods -n $NAMESPACE | grep vllmprefillworker | awk '{print $1}' | head -1)
-DECODE_POD=$(kubectl get pods -n $NAMESPACE | grep vllmdecodeworker | awk '{print $1}' | head -1)
-
-if [ -n "$PREFILL_POD" ]; then
-    echo "=== Prefill Worker Logs (GPU 0): $PREFILL_POD ==="
-    echo "Look for:"
-    echo "  - 'Loading model weights...' (downloading)"
-    echo "  - 'Model loading took X.XX GiB' (loaded)"
-    echo ""
-    kubectl logs $PREFILL_POD -n $NAMESPACE --tail=30
-    echo ""
-fi
-
-if [ -n "$DECODE_POD" ]; then
-    echo "=== Decode Worker Logs (GPU 1): $DECODE_POD ==="
-    echo "Look for:"
-    echo "  - 'Loading model weights...' (downloading)"
-    echo "  - 'Model loading took X.XX GiB' (loaded)"
-    echo ""
-    kubectl logs $DECODE_POD -n $NAMESPACE --tail=30
-fi
-
-if [ -z "$PREFILL_POD" ] && [ -z "$DECODE_POD" ]; then
-    echo "Worker pods not found yet, please wait and try again"
-fi
-```
-
-## Section 4: Testing and Validation
+## Section 6: Benchmark with AIPerf
 
 ### Objectives
-- Expose the service locally using port forwarding
-- Send test requests to the deployment
-- Verify OpenAI API compatibility
-- Test streaming and non-streaming responses
+- Install AIPerf, NVIDIA's open-source load generator for LLM endpoints
+- Measure latency and throughput at low and high load, and explain the difference
 
-### Testing Strategy
-Once your deployment is running (`1/1 Ready`), you'll:
-1. Connect to the frontend via NodePort (already exposed on port 30100)
-2. Test with curl commands
-3. Verify response format and functionality
+### Metrics You'll See
 
-### Step 1: Get Frontend URL
+| Metric | Meaning | Users feel it as... |
+|--------|---------|---------------------|
+| **TTFT** (time to first token) | Time from sending the request to receiving the first token. Dominated by queueing + prefill | "How long until the answer starts?" |
+| **ITL** (inter-token latency) | Average time between consecutive tokens. Dominated by decode | "How fast is the text streaming?" |
+| **Request latency** | Time for the complete answer | Total wait for the whole response |
+| **Output token throughput** | Tokens per second generated across *all* users | How much work the deployment does (cost efficiency) |
+| **Request throughput** | Completed requests per second | Capacity |
 
-The frontend is already exposed via NodePort on port 30100 (set up in Step 2b). Get the connection URL:
+Each latency metric is reported as an average and as percentiles: **p50** (the median request), **p90** and **p99** (the slow tail that the unluckiest 10% and 1% of requests experience). Production targets are usually written as percentiles, for example "p90 TTFT below 500 ms".
 
-```bash
-# Get the node IP
-NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+### Step 1: Install AIPerf
 
-echo "Node IP: $NODE_IP"
-echo ""
-echo "Frontend URL: http://$NODE_IP:30100"
-echo ""
-echo "✓ Access the frontend at: http://$NODE_IP:30100"
-```
-
-### Step 2: Test the `/v1/models` Endpoint
-
-
-```bash
-# Get node IP
-NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
-
-# Test the /v1/models endpoint
-curl http://$NODE_IP:30100/v1/models
-```
-
-### Step 3: Simple Non-Streaming Chat Completion
-
-
-```bash
-# Get node IP
-NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
-
-# Test non-streaming chat completion
-curl http://$NODE_IP:30100/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "model": "Qwen/Qwen2.5-1.5B-Instruct",
-    "messages": [{"role": "user", "content": "Hello! How are you?"}],
-    "stream": false,
-    "max_tokens": 50
-  }'
-```
-
-### Step 4: Test Streaming Response
-
-
-```bash
-# Get node IP
-NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
-
-# Test streaming chat completion
-curl http://$NODE_IP:30100/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "model": "Qwen/Qwen2.5-1.5B-Instruct",
-    "messages": [{"role": "user", "content": "Write a short poem about AI"}],
-    "stream": true,
-    "max_tokens": 100
-  }'
-```
-
-### Step 5: Test with Different Parameters
-
-
-```bash
-# Get node IP
-NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
-
-# Test with different parameters
-curl http://$NODE_IP:30100/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "model": "Qwen/Qwen2.5-1.5B-Instruct",
-    "messages": [{"role": "user", "content": "Explain quantum computing in one sentence"}],
-    "stream": false,
-    "temperature": 0.7,
-    "max_tokens": 100,
-    "top_p": 0.9
-  }'
-```
-
-## Section 5: Benchmarking with AI-Perf
-
-### Objectives
-- Install and configure AI-Perf benchmarking tool
-- Run performance benchmarks against your Kubernetes deployment
-- Analyze throughput, latency, and token metrics
-- Compare performance across different configurations
-
-### Metrics to Measure
-- Throughput (requests/second, tokens/second)
-- Latency (TTFT - Time To First Token, TPOT - Time Per Output Token, end-to-end)
-- GPU utilization
-- KV cache efficiency
-
-### Benchmarking Setup
-You'll run AI-Perf from your local machine against the port-forwarded service, simulating:
-- Different concurrency levels (fixed concurrent requests)
-- Request rate patterns (requests per second)
-- Various workload characteristics
-
-### Step 1: Install AI-Perf (if not already installed)
-
+This installs a pinned AIPerf version into the notebook's Python environment, which is also on the `PATH` of JupyterLab terminals.
 
 ```python
 import subprocess
 import sys
 
-# Ensure pip is available in the venv
-print("Setting up pip in venv...")
-subprocess.run([sys.executable, "-m", "ensurepip", "--default-pip"], 
-               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+result = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "aiperf==0.14.0"])
+version = subprocess.run([sys.executable, "-m", "pip", "show", "aiperf"], capture_output=True, text=True).stdout
+version = next((line.split(":", 1)[1].strip() for line in version.splitlines() if line.startswith("Version:")), None)
+print(f"✅ AIPerf {version} installed" if result.returncode == 0 and version else "❌ AIPerf installation failed (see the error above)")
+```
 
-# Install AI-Perf in the venv
-print("Installing AI-Perf...")
-result = subprocess.run([sys.executable, "-m", "pip", "install", "aiperf", "-q"])
+### Step 2: Run the Baseline Benchmark (One User at a Time)
 
-if result.returncode == 0:
-    print("✓ AI-Perf installed successfully")
-    # Verify aiperf can be imported
-    verify = subprocess.run([sys.executable, "-c", "import aiperf"], capture_output=True)
-    if verify.returncode == 0:
-        print("  aiperf is ready to use")
+> ⚠️ **Run benchmarks in a terminal, not in a notebook cell.** AIPerf draws a live dashboard and runs for a minute or two, which notebook cells don't handle well.
+
+1. Open a terminal: **File → New → Terminal**
+2. Paste and run:
+
+```
+cd ~/dynamo-grove-brev && resources/run-benchmark.sh baseline
+```
+
+This sends 50 requests **one at a time** (concurrency 1), each with a ~550-token prompt and a 150-token answer, and takes about 3 minutes. If the model ends an answer before 150 tokens, AIPerf prints an `OSL mismatch` warning (OSL = output sequence length). That's harmless: the results report the real lengths. With only one request in flight there's no queueing, so the numbers show the best-case latency of this deployment.
+
+### Step 3: Run the High-Concurrency Benchmark
+
+In the same terminal:
+
+```
+cd ~/dynamo-grove-brev && resources/run-benchmark.sh high
+```
+
+This keeps **8 requests in flight** at all times (200 requests in total) and takes about 1.5 minutes. Before you look at the results, predict what happens to TTFT, ITL and total output throughput compared with the baseline.
+
+### Step 4: Compare the Runs
+
+AIPerf saves every run under `artifacts/benchmarks/<mode>-<timestamp>/`: `profile_export_aiperf.json` holds the summary statistics, and `run-info.json` (written by the script) records which deployment and router mode were measured. This cell prints the latest run of each kind side by side. You'll reuse it in Lab 3.
+
+```python
+import glob
+import json
+import os
+
+# Keep the latest run for each (deployment, router mode, benchmark mode) combination.
+latest = {}
+pattern = os.path.expanduser("~/dynamo-grove-brev/artifacts/benchmarks/*/profile_export_aiperf.json")
+for summary_file in sorted(glob.glob(pattern)):
+    run_dir = os.path.dirname(summary_file)
+    info_file = os.path.join(run_dir, "run-info.json")
+    info = json.load(open(info_file)) if os.path.exists(info_file) else {}
+    mode = info.get("mode", os.path.basename(run_dir).split("-")[0])
+    key = (info.get("deployment", "?"), info.get("router_mode", "?"), mode)
+    latest[key] = (info.get("started", ""), json.load(open(summary_file)))
+
+if not latest:
+    print("No benchmark results yet: run resources/run-benchmark.sh in a terminal first (Steps 2 and 3).")
 else:
-    print("⚠️  Installation had issues, but may still work")
+    print(f"{'deployment':<17}{'router':<13}{'run':<10}{'TTFT avg':>10}{'TTFT p90':>10}{'ITL avg':>9}"
+          f"{'latency avg':>13}{'output tok/s':>14}{'req/s':>7}")
+    for (deployment, router, mode), (started, r) in sorted(latest.items(), key=lambda item: item[1][0]):
+        print(f"{deployment:<17}{router:<13}{mode:<10}"
+              f"{r['time_to_first_token']['avg']:>8.1f}ms{r['time_to_first_token']['p90']:>8.1f}ms"
+              f"{r['inter_token_latency']['avg']:>7.2f}ms{r['request_latency']['avg']:>11.0f}ms"
+              f"{r['output_token_throughput']['avg']:>14.0f}{r['request_throughput']['avg']:>7.2f}")
 ```
 
-### Step 2: Run Baseline Benchmark (Low Concurrency)
+**How to read the comparison**
+- **Throughput goes up a lot** with 8 concurrent requests: the GPUs process requests in *batches*, and a batch of 8 costs barely more per step than a batch of 1.
+- **ITL goes up a little**: each decode step now does more work.
+- **TTFT goes up**, but not because the prefill worker is overloaded: each prefill still takes only about 70 ms. With 8 requests in flight, several KV-cache transfers from the prefill pod to the decode pod run at the same time and share the pod network, so each transfer takes longer (about 240 ms instead of 140 ms when we tested) and each request waits longer for its first token. (In Lab 2 you'll measure each part of the TTFT with Prometheus.)
+- This is the fundamental trade-off of LLM serving: **throughput (cost per token) versus latency (user experience)**. Dynamo's features (disaggregation, KV-aware routing, autoscaling with the Planner) are tools for getting more of both.
 
-**⚠️ IMPORTANT: Run benchmarks in a TERMINAL, not in notebook cells (aiperf can crash the kernel).**
-
-**To run this benchmark:**
-
-1. Open a new terminal (File → New → Terminal in JupyterLab)
-2. Copy and paste this command:
-
-```
-cd ~/dynamo-grove-brev/resources && ./run-benchmark.sh baseline
-```
-
-This will run a low concurrency benchmark (1 concurrent request, 100 total requests) and display metrics including:
-- Time to First Token (TTFT)
-- Token throughput
-- Request latency
-- Percentile distributions (p50, p90, p99)
-
-### Step 3: Run Benchmark with Higher Concurrency
-
-**⚠️ IMPORTANT: Run benchmarks in a TERMINAL, not in notebook cells.**
-
-**To run this benchmark:**
-
-1. Open a new terminal (File → New → Terminal in JupyterLab)
-2. Copy and paste this command:
-
-```
-cd ~/dynamo-grove-brev/resources && ./run-benchmark.sh high
-```
-
-This will run a high concurrency benchmark (4 concurrent requests, 200 total requests) to stress test the system and see how it handles multiple simultaneous users.
-
-### Step 4: Run Benchmark with Request Rate
-
-**⚠️ IMPORTANT: Run benchmarks in a TERMINAL, not in notebook cells.**
-
-**To run this benchmark:**
-
-1. Open a new terminal (File → New → Terminal in JupyterLab)
-2. Copy and paste this command:
-
-```
-cd ~/dynamo-grove-brev/resources && ./run-benchmark.sh rate
-```
-
-This will run a request rate benchmark (10 requests per second, 200 total requests) to simulate a steady stream of users hitting the API at a controlled rate.
-
-### Step 5: Analyze Results
-
-Review the benchmark outputs above. Key metrics to look for:
-- **Throughput**: requests/second and tokens/second
-- **TTFT (Time To First Token)**: How quickly does the first token appear?
-- **TPOT (Time Per Output Token)**: Generation speed
-- **End-to-end latency**: Total request time
-
-
+> 💡 **Optional**: `resources/run-benchmark.sh rate` sends a steady 4 requests per second instead of a fixed concurrency, which is closer to real traffic. In Lab 2 you'll run the same load as `high` for 2 minutes (`sustained` mode) and watch it live in Grafana.
 
 ---
-
-**Next Steps:**
-- Continue to **Lab 2: Monitoring and Observability** to add dashboards and metrics
-- Or skip to **Lab 3: Distributed Serving** for multi-GPU deployments
-- See **Appendix** for cleanup commands (only if completely done with all labs)
 
 ## Troubleshooting
 
-### Check Pod Status
-
+Run this cell for a quick health report of everything in the namespace.
 
 ```bash
 export NAMESPACE=${NAMESPACE:-dynamo}
 
-# Check all pods in your namespace
-kubectl get pods -n $NAMESPACE
-
+echo "=== DynamoGraphDeployments ==="
+kubectl get dgd -n $NAMESPACE
 echo ""
-echo "# To describe a specific pod to see errors:"
-echo "# kubectl describe pod <pod-name> -n $NAMESPACE"
-```
-
-### View Pod Logs
-
-
-```bash
-export NAMESPACE=${NAMESPACE:-dynamo}
-
-# View logs from a specific component
-echo "Frontend logs:"
-kubectl logs -l component=Frontend -n $NAMESPACE --tail=50
-
+echo "=== Pods ==="
+kubectl get pods -n $NAMESPACE -L nvidia.com/dynamo-component-type
 echo ""
-echo "Worker logs:"
-kubectl logs -l component=VllmDecodeWorker -n $NAMESPACE --tail=50
+echo "=== Recent warnings ==="
+kubectl get events -n $NAMESPACE --field-selector type=Warning --sort-by=.lastTimestamp 2>/dev/null | tail -10
 ```
 
-### Check Deployment Status
+### Common Problems
 
+| Symptom | Likely cause | What to do |
+|---------|--------------|------------|
+| Pod stuck in `Pending` | No free GPU (an old deployment still holds one) | `kubectl describe pod <pod> -n dynamo` and read *Events*. List GPU pods with `kubectl get pods -A -o wide`, delete old deployments with `kubectl delete dgd <name> -n dynamo` |
+| Pod in `ContainerCreating` for minutes | Large image being pulled | Wait; `kubectl describe pod <pod> -n dynamo` shows `Pulling image` |
+| Pod in `CrashLoopBackOff` or `RESTARTS` > 0 | The worker process exited | `kubectl logs <pod> -n dynamo --previous` shows the logs of the crashed run |
+| `READY 0/1` for more than 5 minutes | The worker is still loading, or is unhealthy | `kubectl logs -f <pod> -n dynamo` |
+| `curl: (7) Failed to connect ... 30100` | NodePort service missing or frontend not ready | Re-run Section 3 Step 6; check `kubectl get endpointslices -n dynamo` |
+| `{"error": ... "model not found"}` | No worker has registered the model yet | Wait for Ready; check `curl http://$NODE_IP:30100/v1/models` |
+| `kubectl apply` rejected with a webhook error | The operator's validation caught a mistake in the manifest | Read the message: it names the field that's wrong |
 
-```bash
-export NAMESPACE=${NAMESPACE:-dynamo}
+**Useful commands**
 
-# Check DynamoGraphDeployment status
-echo "DynamoGraphDeployment status:"
-kubectl describe dynamographdeployment vllm-disagg-router -n $NAMESPACE
-
-echo ""
-echo "Operator logs:"
-kubectl logs -l app.kubernetes.io/name=dynamo-operator -n $NAMESPACE --tail=50
 ```
-
-### Check Recent Events
-
-
-```bash
-export NAMESPACE=${NAMESPACE:-dynamo}
-
-# View recent events in your namespace
-kubectl get events -n $NAMESPACE --sort-by=.lastTimestamp | tail -20
+kubectl get pods -n dynamo                                      # status of everything
+kubectl describe dgd vllm-disagg -n dynamo                      # deployment status and events
+kubectl logs -f <pod-name> -n dynamo                            # live logs of a pod
+kubectl logs <pod-name> -n dynamo --previous                    # logs of the previous (crashed) container
+kubectl logs -n dynamo -l app.kubernetes.io/name=dynamo-operator --tail=50   # operator logs
+k9s -n dynamo                                                   # terminal UI for Kubernetes (press ? for help, :q to quit)
 ```
-
-### Common Issues
-
-1. **ImagePullBackOff**: Check if you have access to NGC containers. Verify image version is correct.
-2. **Pods stuck in Pending**: Check if GPU resources are available: `kubectl describe pod <pod-name> -n $NAMESPACE`
-3. **Model download slow**: First run takes longer due to model download. Check worker logs for progress.
-4. **Port forward not working**: Make sure pods are `1/1 Ready` before forwarding. Kill existing port-forward processes: `pkill -f port-forward`
-
----
-
-## Known Issues (v0.8.0)
-
-**⚠️ Important Notes for Dynamo v0.8.0:**
-
-1. **Validation Webhook Timing**: In rare cases, validation webhooks may reject valid configurations during high cluster load. If deployment fails with validation errors, wait 30 seconds and retry.
-
-2. **K8s-native Discovery Cold Start**: First request after deployment may take 5-10s longer as EndpointSlices propagate. Subsequent requests are fast.
-
-3. **TCP Transport Port Conflicts**: If using custom ports, ensure they don't conflict with existing services. Default ports (8000, 8001) are usually safe.
-
-4. **Model Loading on Multiple GPUs**: For multi-GPU setups, ensure sufficient shared memory (`/dev/shm`) is available. Add `--shm-size=2g` to worker pod spec if needed.
-
-**Workarounds:**
-- For webhook issues: Add `--wait --timeout=5m` to helm installs
-- For discovery delays: Add readiness probe with longer `initialDelaySeconds`
-- Check [GitHub Issues](https://github.com/ai-dynamo/dynamo/issues) for latest updates
-
-**Fixed in v0.8.1+:** Many of these issues are addressed in patch releases. Check release notes for updates.
 
 ---
 
 ## Summary
 
 ### What You Learned
-- ✅ How to set up a namespace-scoped Dynamo deployment on Kubernetes
-- ✅ Kubernetes-based disaggregated deployment architecture
-- ✅ Creating and managing DynamoGraphDeployment resources
-- ✅ Backend engine deployment (vLLM)
-- ✅ Testing with OpenAI-compatible API
-- ✅ Performance benchmarking with AI-Perf
-
-### Key Takeaways
-- Namespace-scoped operators enable safe multi-tenant deployments
-- Disaggregated serving separates prefill and decode for optimized resource utilization
-- KV-cache routing provides intelligent load balancing across replicas
-- DynamoGraphDeployment CRD simplifies complex inference deployments
-- AI-Perf provides comprehensive performance insights
+- ✅ Prefill is compute-bound and decides TTFT; decode is memory-bound and decides ITL
+- ✅ The KV cache is the per-request working memory that disaggregated serving moves between GPUs with NIXL
+- ✅ The Dynamo operator turns one `DynamoGraphDeployment` into pods, services and discovery records
+- ✅ Dynamo 1.7 needs no etcd or NATS: discovery uses the Kubernetes API and requests use direct TCP
+- ✅ The frontend is OpenAI-compatible: curl and the OpenAI SDK work unchanged
+- ✅ Logs and metrics prove each request visited both the prefill and the decode GPU
+- ✅ Load testing shows the throughput-versus-latency trade-off
 
 ### Next Steps
-- **(Optional)** Complete the **Monitoring Extension** (`lab1-monitoring.md`) to set up Prometheus and Grafana for observability
-- In **Lab 2**, you'll explore advanced optimizations and use AIConfigurator to optimize configurations for larger models
+- **Lab 2: Monitoring and Observability.** Keep this deployment running! You'll connect it to Prometheus and Grafana and watch these metrics live.
+- **Lab 3: KV-Aware Routing.** Run two identical workers behind Dynamo's cache-aware router.
 
 ---
 
-## Appendix: Step-by-Step Commands
+## Appendix: Cleanup
 
-This appendix provides complete commands for each section. Use these as a reference during the lab.
+> ⚠️ **Don't run this during the workshop.** Lab 2 uses this deployment, and Lab 3 removes it for you when it needs the GPUs.
 
-**Note for MicroK8s users:** Replace `kubectl` with `microk8s kubectl` in all commands below, or set up an alias:
-
-
-```bash
-alias kubectl='microk8s kubectl'
 ```
+# Remove the Lab 1 deployment and its NodePort service (frees both GPUs)
+kubectl delete dgd vllm-disagg -n dynamo
+kubectl delete svc vllm-frontend-nodeport -n dynamo
 
-### A0. Troubleshooting Pod Issues
-
-If your pods are in `Error` or `CrashLoopBackOff` state, use this comprehensive diagnostic:
-
-```bash
-export NAMESPACE=${NAMESPACE:-dynamo}
-
-echo "=== Pod Status ==="
-kubectl get pods -n $NAMESPACE | grep vllm
-echo ""
-
-echo "=== GPU Availability ==="
-kubectl get nodes -o custom-columns=NAME:.metadata.name,GPUs:.status.capacity.nvidia\\.com/gpu,GPU-Allocatable:.status.allocatable.nvidia\\.com/gpu
-echo ""
-
-echo "=== Checking Secrets ==="
-kubectl get secret hf-token-secret -n $NAMESPACE &>/dev/null && echo "✓ HF token secret exists" || echo "✗ HF token secret missing!"
-kubectl get secret ngc-secret -n $NAMESPACE &>/dev/null && echo "✓ NGC secret exists" || echo "✗ NGC secret missing!"
-echo ""
-
-echo "=== Prefill Worker Logs (last 30 lines) ==="
-PREFILL_POD=$(kubectl get pods -n $NAMESPACE | grep vllmprefillworker | awk '{print $1}' | head -1)
-if [ -n "$PREFILL_POD" ]; then
-    kubectl logs $PREFILL_POD -n $NAMESPACE --tail=30
-else
-    echo "No prefill pod found"
-fi
-echo ""
-
-echo "=== Decode Worker Logs (last 30 lines) ==="
-DECODE_POD=$(kubectl get pods -n $NAMESPACE | grep vllmdecodeworker | awk '{print $1}' | head -1)
-if [ -n "$DECODE_POD" ]; then
-    kubectl logs $DECODE_POD -n $NAMESPACE --tail=30
-else
-    echo "No decode pod found"
-fi
-echo ""
-
-echo "=== Common Issues ==="
-echo "1. If 'insufficient gpu' error: You need 2 GPUs for disaggregated serving"
-echo "2. If 'HF_TOKEN' error: Make sure you created the hf-token-secret"
-echo "3. If 'ImagePullBackOff': Check NGC secret and credentials"
-echo "4. If model download errors: Check network connectivity to huggingface.co"
+# Remove everything, including the Dynamo platform (only when you're done with ALL labs)
+helm uninstall dynamo-platform -n dynamo
+kubectl delete namespace dynamo
 ```
-
-### A1. Environment Setup
-
-
-```bash
-# Verify kubectl is installed and configured
-kubectl version --client
-kubectl cluster-info
-
-# Set your configuration
-export NAMESPACE="dynamo"
-export RELEASE_VERSION="0.8.0"     # Dynamo version
-export HF_TOKEN="your_hf_token"    # Your HuggingFace token
-export CACHE_PATH="/data/huggingface-cache"  # Shared cache path
-
-# Create your personal namespace
-kubectl create namespace ${NAMESPACE}
-
-# Verify namespace was created
-kubectl get namespace ${NAMESPACE}
-
-# Check GPU nodes are available (optional)
-kubectl get nodes -o custom-columns=NAME:.metadata.name,GPUs:.status.capacity.nvidia\\.com/gpu
-```
-
-### A2. Install Dynamo Platform (Namespace-Scoped)
-
-
-```bash
-# Step 1: Check if CRDs are already installed (cluster-wide)
-if kubectl get crd dynamographdeployments.nvidia.com &>/dev/null && \
-   kubectl get crd dynamocomponentdeployments.nvidia.com &>/dev/null; then
-    echo "✓ CRDs already installed"
-else
-    echo "⚠️  CRDs not found. Ask instructor to install them, or run:"
-    echo "helm fetch https://helm.ngc.nvidia.com/nvidia/ai-dynamo/charts/dynamo-crds-${RELEASE_VERSION}.tgz"
-    echo "helm install dynamo-crds dynamo-crds-${RELEASE_VERSION}.tgz --namespace default"
-fi
-
-# Step 2: Download Dynamo platform helm chart
-helm fetch https://helm.ngc.nvidia.com/nvidia/ai-dynamo/charts/dynamo-platform-${RELEASE_VERSION}.tgz
-
-# Step 3: Install namespace-scoped Dynamo platform
-# IMPORTANT: --set dynamo-operator.namespaceRestriction.enabled=true restricts operator to this namespace
-helm install dynamo-platform dynamo-platform-${RELEASE_VERSION}.tgz \
-  --namespace ${NAMESPACE} \
-  --set dynamo-operator.namespaceRestriction.enabled=true
-
-# Step 4: Wait for platform pods to be ready (~2-3 minutes)
-echo "Waiting for platform pods to be ready..."
-kubectl wait --for=condition=ready pod \
-  --all \
-  --namespace ${NAMESPACE} \
-  --timeout=300s
-
-# Step 5: Verify platform is running
-kubectl get pods -n ${NAMESPACE}
-# You should see: dynamo-operator, etcd, and nats pods in Running state
-
-# Step 6: Create HuggingFace token secret
-kubectl create secret generic hf-token-secret \
-  --from-literal=HF_TOKEN="${HF_TOKEN}" \
-  --namespace ${NAMESPACE}
-
-# Verify secret was created
-kubectl get secret hf-token-secret -n ${NAMESPACE}
-```
-
-### A3. Deploy Your First Model
-
-Create a deployment YAML file `disagg_router.yaml`:
-
-```yaml
-# disagg_router.yaml
-apiVersion: nvidia.com/v1alpha1
-kind: DynamoGraphDeployment
-metadata:
-  name: vllm-disagg-router
-spec:
-  services:
-    Frontend:
-      dynamoNamespace: vllm-disagg-router
-      componentType: frontend
-      replicas: 1
-      extraPodSpec:
-        mainContainer:
-          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:${RELEASE_VERSION}
-      envs:
-        - name: DYN_ROUTER_MODE
-          value: disaggregated
-    VllmPrefillWorker:
-      envFromSecret: hf-token-secret
-      dynamoNamespace: vllm-disagg-router
-      componentType: worker
-      replicas: 1
-      resources:
-        limits:
-          gpu: "1"
-      envs:
-        - name: DYN_LOG
-          value: "info"
-      extraPodSpec:
-        volumes:
-        - name: local-model-cache
-          hostPath:
-            path: ${CACHE_PATH}  # Defaults to /data/huggingface-cache
-            type: DirectoryOrCreate
-        mainContainer:
-          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:${RELEASE_VERSION}
-          securityContext:
-            capabilities:
-              add:
-                - IPC_LOCK
-          volumeMounts:
-          - name: local-model-cache
-            mountPath: /root/.cache
-          workingDir: /workspace/components/backends/vllm
-          command:
-            - /bin/sh
-            - -c
-          args:
-            - python3 -m dynamo.vllm --model Qwen/Qwen2.5-1.5B-Instruct --tensor-parallel-size 1
-    VllmDecodeWorker:
-      envFromSecret: hf-token-secret
-      dynamoNamespace: vllm-disagg-router
-      componentType: worker
-      replicas: 1
-      resources:
-        limits:
-          gpu: "1"
-      envs:
-        - name: DYN_LOG
-          value: "info"
-      extraPodSpec:
-        volumes:
-        - name: local-model-cache
-          hostPath:
-            path: ${CACHE_PATH}  # Defaults to /data/huggingface-cache
-            type: DirectoryOrCreate
-        mainContainer:
-          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:${RELEASE_VERSION}
-          securityContext:
-            capabilities:
-              add:
-                - IPC_LOCK
-          volumeMounts:
-          - name: local-model-cache
-            mountPath: /root/.cache
-          workingDir: /workspace/components/backends/vllm
-          command:
-            - /bin/sh
-            - -c
-          args:
-            - python3 -m dynamo.vllm --model Qwen/Qwen2.5-1.5B-Instruct --tensor-parallel-size 1
-```
-
-Deploy the model:
-
-
-```bash
-# Apply the deployment
-kubectl apply -f disagg_router.yaml --namespace ${NAMESPACE}
-
-# Monitor deployment progress
-kubectl get dynamographdeployment -n ${NAMESPACE}
-
-# Watch pods starting up (this takes 4-6 minutes for first run)
-kubectl get pods -n ${NAMESPACE} -w
-# Press Ctrl+C to stop watching
-
-# Check specific pod status
-kubectl get pods -n ${NAMESPACE} | grep vllm
-
-# View worker logs to see model loading progress
-WORKER_POD=$(kubectl get pods -n ${NAMESPACE} | grep vllmdecodeworker | head -1 | awk '{print $1}')
-kubectl logs ${WORKER_POD} -n ${NAMESPACE} --tail=50 --follow
-```
-
-### A4. Test the Deployment
-
-
-```bash
-# The frontend is exposed via NodePort on port 30100
-# Get the node IP
-NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
-
-echo "Frontend URL: http://$NODE_IP:30100"
-echo ""
-echo "Quick test commands (run in terminal):"
-echo ""
-echo "# Test 1: Check available models"
-echo "curl http://$NODE_IP:30100/v1/models"
-echo ""
-echo "# Test 2: Simple chat completion"
-echo "curl http://$NODE_IP:30100/v1/chat/completions -H 'Content-Type: application/json' -d '{\"model\": \"Qwen/Qwen2.5-1.5B-Instruct\", \"messages\": [{\"role\": \"user\", \"content\": \"Hello!\"}], \"stream\": false, \"max_tokens\": 50}'"
-```
-
-### A5. Benchmark with AI-Perf
-
-
-```bash
-# Get node IP
-NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
-FRONTEND_URL="http://$NODE_IP:30100"
-
-echo "Benchmarking frontend at: $FRONTEND_URL"
-echo ""
-
-# Install AI-Perf (if not already installed)
-pip install aiperf -q
-
-echo "=== Running benchmarks ==="
-echo ""
-
-# Run a simple benchmark (adjust parameters as needed)
-echo "1. Low concurrency benchmark..."
-aiperf profile     --log-level warning     --model Qwen/Qwen2.5-1.5B-Instruct     --url $FRONTEND_URL     --endpoint-type chat     --streaming     --concurrency 1     --request-count 100
-
-# Run with higher concurrency
-echo ""
-echo "2. High concurrency benchmark..."
-aiperf profile     --log-level warning     --model Qwen/Qwen2.5-1.5B-Instruct     --url $FRONTEND_URL     --endpoint-type chat     --streaming     --concurrency 4     --request-count 200
-
-# Run with request rate
-echo ""
-echo "3. Request rate benchmark..."
-aiperf profile     --log-level warning     --model Qwen/Qwen2.5-1.5B-Instruct     --url $FRONTEND_URL     --endpoint-type chat     --streaming     --request-rate 10     --request-count 200
-```
-
-### A6. Scale Your Deployment
-
-
-```bash
-# Edit your disagg_router.yaml and change replicas from 1 to 2
-# Then reapply:
-kubectl apply -f disagg_router.yaml --namespace ${NAMESPACE}
-
-# Watch the new worker come online
-kubectl get pods -n ${NAMESPACE} -w
-
-# Test that load is distributed (KV-cache routing should work)
-# Run multiple requests and check logs from both workers
-kubectl logs -l component=VllmDecodeWorker -n ${NAMESPACE} --tail=20
-```
-
-### A7. Cleanup (⚠️ ONLY AFTER COMPLETING ALL LABS)
-
-**⚠️ WARNING: DO NOT RUN THIS DURING THE WORKSHOP**
-
-This cleanup is **ONLY** for when you're completely done with:
-- ✅ Lab 1: Deployment
-- ✅ Lab 2: Monitoring (requires Lab 1 deployment running)
-- ✅ Lab 3: Distributed Serving (requires platform installed)
-
-**If you're continuing to Lab 2 or Lab 3, DO NOT run these commands.**
-
-```bash
-# Step 1: Delete the Lab 1 deployment (only after Lab 2 is done)
-export NAMESPACE=${NAMESPACE:-dynamo}
-kubectl delete dynamographdeployment vllm-disagg-router -n ${NAMESPACE}
-kubectl delete svc vllm-frontend-nodeport -n ${NAMESPACE}
-
-# Step 2: Verify pods are terminating
-kubectl get pods -n ${NAMESPACE}
-
-# Step 3: (Optional) Complete cleanup after ALL labs
-# This removes everything including the platform:
-# kubectl delete namespace ${NAMESPACE}
-# helm uninstall dynamo-platform -n ${NAMESPACE}
-# helm uninstall dynamo-crds -n default
-```
-
-### A8. Troubleshooting
-
-
-```bash
-# Check pod status
-kubectl get pods -n ${NAMESPACE}
-
-# Describe a pod to see errors
-kubectl describe pod <pod-name> -n ${NAMESPACE}
-
-# View logs from a specific pod
-kubectl logs <pod-name> -n ${NAMESPACE}
-
-# Check DynamoGraphDeployment status
-kubectl describe dynamographdeployment vllm-disagg-router -n ${NAMESPACE}
-
-# Check operator logs
-kubectl logs -l app.kubernetes.io/name=dynamo-operator -n ${NAMESPACE}
-
-# Check if image pull is working
-kubectl get events -n ${NAMESPACE} --sort-by='.lastTimestamp'
-```
-
-

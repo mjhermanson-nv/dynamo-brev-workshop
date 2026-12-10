@@ -1,134 +1,112 @@
-# Dynamo on Brev
+# Dynamo on Brev: Hands-On Workshop
 
-Interactive Jupyter notebooks for learning and deploying NVIDIA Dynamo on Kubernetes using [Brev](https://brev.dev). These guides walk you through deploying high-performance LLM inference workloads with monitoring and observability.
+Three hands-on Jupyter labs that take you from an empty Kubernetes cluster to a monitored, multi-GPU LLM service built with **[NVIDIA Dynamo](https://github.com/ai-dynamo/dynamo) 1.7.1**. The labs run on a [Brev](https://brev.nvidia.com) GPU instance that comes with Kubernetes, the NVIDIA GPU Operator, Prometheus and Grafana already set up.
 
-**Note**: These guides are designed for Brev environments with automatic Grafana tunneling and pre-configured networking. They may require modifications for other Kubernetes platforms.
+The labs are written for engineers who are new to LLM serving: every step explains *what* it does and *why*, and every lab ends with troubleshooting tips and a summary.
 
-## 📚 Guides
+## 📚 Labs
 
-### 01 - Dynamo Deployment Guide
-**File**: `01-dynamo-deployment-guide.ipynb`
+| Lab | Notebook | Duration | What you'll do |
+|-----|----------|----------|----------------|
+| **1. Deploy disaggregated serving** | `01-dynamo-deployment-guide.ipynb` | ~75 min | Learn prefill, decode and the KV cache; install the Dynamo platform with Helm; deploy NVIDIA's Llama-3.1-Nemotron-Nano-8B with separate **prefill and decode workers** on two GPUs; call the OpenAI-compatible API with curl and the OpenAI SDK; prove that the KV cache moved between GPUs; benchmark with AIPerf |
+| **2. Monitoring and observability** | `02-monitoring-and-observability.ipynb` | ~45 min | See how Prometheus scrapes Dynamo (PodMonitors, labels); query TTFT, ITL, throughput and GPU metrics with PromQL; load the official Dynamo Grafana dashboards and watch a load test live; rebuild a request's timeline from logs; create an alerting rule |
+| **3. KV-aware routing** | `03-kv-aware-routing.ipynb` | ~60 min | Run two identical workers behind Dynamo's **KV-aware router**; see prefix caching, KV events and the router's cost decisions; compare against round-robin with a controlled experiment and under load |
 
-Deploy a **disaggregated serving** model where inference workloads are split between specialized workers. One worker handles prompt processing (prefill) while another generates response tokens (decode). This architecture optimizes GPU utilization by dedicating resources to each task. You'll deploy a small language model (Qwen 1.5B) on 2 GPUs, test it using OpenAI-compatible APIs, and run performance benchmarks.
+Plan for about 3 hours plus breaks. The labs build on each other: Lab 2 monitors the Lab 1 deployment, and Lab 3 replaces it.
 
-**Duration**: ~90 minutes
+## 🖥️ The Environment
 
-### 02 - Monitoring and Observability
-**File**: `02-monitoring-and-observability.ipynb`
+| Component | Version / details |
+|-----------|-------------------|
+| GPUs | 2 × NVIDIA GPU (tested on 2 × L40S 48 GB) |
+| Kubernetes | MicroK8s, single node, with the NVIDIA GPU Operator (device plugin, DCGM exporter) |
+| Dynamo | 1.7.1: `dynamo-platform` Helm chart and `nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1` (vLLM backend) |
+| Model | [`nvidia/Llama-3.1-Nemotron-Nano-8B-v1`](https://huggingface.co/nvidia/Llama-3.1-Nemotron-Nano-8B-v1): 8 billion parameters, ~16 GB, public. Licensed for commercial use under the [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/) (plus the [Llama 3.1 Community License](https://www.llama.com/llama3_1/license/)). Built with Llama |
+| Monitoring | kube-prometheus-stack (Prometheus, Grafana, Alertmanager), Grafana read-only without login |
+| Benchmarking | [AIPerf](https://github.com/ai-dynamo/aiperf) 0.14.0 |
 
-Add monitoring to your Dynamo deployment using the cluster's built-in Prometheus and Grafana. You'll configure automatic metrics collection from your deployment, import a pre-built dashboard showing key performance indicators, and learn to interpret critical metrics like time-to-first-token (TTFT) and inter-token latency (ITL). Generate load and watch real-time metrics to understand your deployment's behavior.
+**No NGC API key or Hugging Face token is needed**: Dynamo's container images and Helm charts are public, and so is the model.
 
-**Duration**: ~20 minutes
+### What `oneshot.sh` sets up
 
-### 03 - KV-Aware Routing
-**File**: `03-kv-aware-routing.ipynb`
+When the Brev instance is created, `oneshot.sh` prepares everything the labs need (about 5-10 minutes after the instance boots). It is idempotent, so it is safe to run again:
+- MicroK8s with DNS, storage and Helm; the NVIDIA GPU Operator, configured for the instance's driver
+- kube-prometheus-stack with a Grafana port-forward on port 30080 for the Brev secure link, and GPU metrics (DCGM) wired into Prometheus
+- Command-line tools: `kubectl`, `helm`, `k9s` (a terminal UI for Kubernetes) and `uv` (JupyterLab itself comes with the Brev instance)
+- A pre-pulled Dynamo runtime image and a pre-downloaded model, so the labs don't wait on large downloads
+- A final check that Kubernetes can schedule the GPUs
 
-Learn **KV-aware routing**, an intelligent load balancing feature that tracks which workers have cached data and routes requests accordingly. Deploy 2 identical workers (data parallelism) where the router monitors cache state via NATS and directs requests with similar prefixes to workers with matching cached blocks. This reduces time-to-first-token for chatbots, document Q&A, and any workload with repeated prompt patterns. Deploy NATS for cache coordination, configure the frontend with `--router-mode kv`, and demonstrate cache-aware routing benefits.
+## 🚀 Getting Started
 
-**Duration**: ~60 minutes  
-**Note**: Requires NATS deployment for cache event coordination. Different from Lab 1's disaggregated architecture.
+1. Deploy the workshop launchable on Brev (your instructor will share the link) and wait until the instance is **Running** and the setup has finished.
+2. In the Brev console, open **JupyterLab** for your instance.
+3. In JupyterLab, open `01-dynamo-deployment-guide.ipynb` and run the cells from top to bottom (**Shift+Enter**).
+4. Grafana is used from Lab 2 on. Its link is printed in Lab 2, and you can also find it in the Brev console under **Access → Using Secure Links** (port 30080).
 
-## 🚀 Quick Start
+## 👩‍🏫 Notes for Instructors
 
-This workshop is designed to run on Brev workspaces with pre-configured GPU infrastructure.
-
-### Getting Started
-
-1. Open this workspace in Brev
-2. Start Jupyter Lab (if not already running)
-3. Open `01-dynamo-deployment-guide.ipynb` to begin
-
-**Note**: These guides use Brev-specific features like Grafana tunneling and pre-configured Kubernetes clusters.
-
-## 📖 Guide Structure
-
-Each guide is provided in two formats:
-- **`.md`** - Markdown source (authoritative, use for editing)
-- **`.ipynb`** - Jupyter notebook (generated from markdown)
-
-The markdown format allows for better version control and easier editing. Use the sync script to update notebooks:
+**Before the session**, on each instance (or a sample of them), open a JupyterLab terminal and check:
 
 ```bash
-cd resources
-./sync-notebooks.sh
+kubectl get nodes                                                          # STATUS Ready
+kubectl get nodes -o jsonpath='{.items[0].status.allocatable.nvidia\.com/gpu}'; echo   # 2
+kubectl get pods -n monitoring                                             # all Running
+curl -s -o /dev/null -w '%{http_code}\n' http://localhost:30080/api/health # 200
 ```
+
+**Timing.** The slowest steps are the first model deployment in Lab 1 (1-3 minutes) and the AIPerf runs (1.5-5 minutes each). The benchmarks run in a terminal, so students can read ahead while they run.
+
+**Where students get stuck**
+- Running cells out of order. Every bash cell sets its own defaults, but Python cells depend on earlier Python cells in the same lab.
+- Lab 3 needs both GPUs: its first section deletes the Lab 1 deployment. If worker pods stay `Pending`, the Lab 1 pods still hold the GPUs.
+- Grafana is read-only. Viewers can change time ranges and variables but cannot edit panels or use Explore; the PromQL exercises run in the notebook instead.
+
+**Resetting a student's environment**: each lab ends with a cleanup appendix. To start over completely: `kubectl delete dgd --all -n dynamo`, `helm uninstall dynamo-platform -n dynamo`, `kubectl delete namespace dynamo`.
 
 ## 📁 Repository Structure
 
 ```
 dynamo-grove-brev/
-├── 01-dynamo-deployment-guide.md/.ipynb      # Guide 1: Deployment
-├── 02-monitoring-and-observability.md/.ipynb # Guide 2: Monitoring
-├── 03-kv-aware-routing.md/.ipynb             # Guide 3: KV-Aware Routing
-├── resources/                                # Supporting files
-│   ├── run-benchmark.sh                      # AI-Perf benchmark wrapper
-│   ├── dynamo-inference-dashboard.json       # Grafana dashboard (Dynamo metrics)
-│   ├── nats-overview-dashboard.json          # Grafana dashboard (NATS metrics)
-│   ├── disagg_router.yaml                    # Example deployment config
-│   ├── sync-notebooks.sh                     # Markdown to notebook sync
-│   ├── NOTEBOOK-WORKFLOW.md                  # Development workflow
-│   └── QUICK-REFERENCE.md                    # Quick command reference
-└── README.md                                 # This file
+├── 01-dynamo-deployment-guide.md/.ipynb       # Lab 1: disaggregated serving
+├── 02-monitoring-and-observability.md/.ipynb  # Lab 2: Prometheus, Grafana, alerts
+├── 03-kv-aware-routing.md/.ipynb              # Lab 3: KV-aware routing
+├── oneshot.sh                                 # Instance setup (run by the Brev launchable)
+├── resources/
+│   ├── dashboards/                            # Official Dynamo Grafana dashboards (used in Lab 2)
+│   ├── run-benchmark.sh                       # AIPerf wrapper: baseline | high | rate | prefix
+│   ├── sync-notebooks.sh                      # Regenerates the .ipynb files from the .md sources
+│   ├── QUICK-REFERENCE.md                     # Command cheat sheet for the workshop
+│   ├── NOTEBOOK-WORKFLOW.md                   # How to edit the labs
+│   └── README.md                              # About the resources
+└── artifacts/                                 # Created by the labs: manifests, benchmark results (gitignored)
 ```
+
+## ✏️ Editing the Labs
+
+The **`.md` files are the source**; the `.ipynb` notebooks are generated from them with [Jupytext](https://jupytext.readthedocs.io). Edit the markdown, then regenerate and commit both:
+
+```bash
+resources/sync-notebooks.sh
+git add 0*-*.md 0*-*.ipynb
+```
+
+See [resources/NOTEBOOK-WORKFLOW.md](resources/NOTEBOOK-WORKFLOW.md) for the conventions (bash cells, Python cells, expected outputs).
 
 ## 🔧 Troubleshooting
 
-### Jupyter Issues
+Each lab has a troubleshooting section for its own steps. For the environment itself:
 
-```bash
-# If notebooks don't open, ensure Jupyter is installed
-pip install jupyterlab jupytext
+| Problem | What to check |
+|---------|---------------|
+| `kubectl` can't reach the cluster | `sudo microk8s status --wait-ready`. The setup script's output is in `~/.lifecycle-script-ls-*.log` |
+| Kubernetes reports 0 GPUs | `kubectl get pods -n gpu-operator-resources`: all pods should be Running or Completed. Re-running `sudo bash oneshot.sh` fixes most setup problems |
+| Grafana link doesn't open | `sudo systemctl restart grafana-portforward`, then `curl http://localhost:30080/api/health` |
+| JupyterLab is not reachable | Restart it from the Brev console |
 
-# Launch Jupyter
-jupyter lab
-```
+## 📖 Further Reading
 
-### Kubernetes Issues
-
-```bash
-# Verify cluster is running
-kubectl get nodes
-kubectl get pods -A
-
-# Check GPU availability
-kubectl get nodes -o json | jq '.items[].status.allocatable | ."nvidia.com/gpu"'
-```
-
-### NGC Authentication
-
-```bash
-# Login to NGC
-helm registry login nvcr.io
-# Username: $oauthtoken
-# Password: <your-ngc-api-key>
-
-# Create pull secret for pods
-kubectl create secret docker-registry ngc-secret \
-  --docker-server=nvcr.io \
-  --docker-username='$oauthtoken' \
-  --docker-password=<your-ngc-api-key> \
-  --namespace dynamo
-```
-
-### Grafana Access
-
-Grafana is exposed via NodePort on the cluster. The notebooks will show you how to access it at `https://grafana0-{hostname}.brevlab.com/` (or your cluster's equivalent).
-
-## 📚 Resources
-
-- **Dynamo Documentation**: https://docs.nvidia.com/dynamo/latest/
-- **Dynamo GitHub**: https://github.com/ai-dynamo/dynamo
-- **NGC Catalog**: https://catalog.ngc.nvidia.com/
-- **AI-Perf**: https://github.com/ai-dynamo/aiperf
-
-## 💡 Tips
-
-- **Start with Guide 1**: Sets up the foundation for all subsequent guides
-- **Run benchmarks in terminals**: Use `resources/run-benchmark.sh` to avoid crashing notebook kernels
-- **Check logs with kubectl**: Essential for troubleshooting deployment issues
-- **Use k9s for troubleshooting**: Terminal UI available for easier Kubernetes debugging (`k9s` command)
-- **Monitor resource usage**: Keep an eye on GPU memory and CPU utilization
-
----
-
-**Happy learning! 🚀**
+- Dynamo documentation: https://docs.nvidia.com/dynamo/latest/
+- Dynamo 1.7.1 release: https://github.com/ai-dynamo/dynamo/releases/tag/v1.7.1
+- Dynamo Kubernetes examples for vLLM: https://github.com/ai-dynamo/dynamo/tree/v1.7.1/examples/backends/vllm/deploy
+- AIPerf: https://github.com/ai-dynamo/aiperf
+- Brev documentation: https://docs.nvidia.com/brev/latest/

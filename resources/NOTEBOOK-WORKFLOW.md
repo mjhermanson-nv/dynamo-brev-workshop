@@ -1,121 +1,82 @@
-# Notebook Workflow Guide
+# Editing the Labs
 
-This lab uses **Jupytext** and **nbstripout** to maintain clean version control for Jupyter notebooks.
+This page is for workshop authors and instructors who change the lab content.
 
-## Tools Installed
+## The `.md` files are the source
 
-### 1. Jupytext
-Keeps `.ipynb` and `.md` files in sync. The markdown format is better for:
-- Git diffs (see actual content changes)
-- Code reviews
-- Merge conflicts
+Each lab exists twice:
 
-### 2. nbstripout
-Automatically strips notebook outputs before committing to prevent:
-- Large binary diffs
-- Merge conflicts in output cells
-- Committing sensitive data in outputs
+| File | Role |
+|------|------|
+| `0N-<name>.md` | **The source.** Plain Markdown, easy to read and review in git diffs. Edit this one. |
+| `0N-<name>.ipynb` | Generated from the `.md` file by [Jupytext](https://jupytext.readthedocs.io). This is what students open in JupyterLab. |
 
-## Recommended Workflow
+Never edit the `.ipynb` by hand: the next regeneration overwrites it.
 
-### Option A: Edit Markdown Files (Recommended)
+## Workflow
 
-1. **Edit the `.md` file** with your favorite editor
+1. Edit the `.md` file in any editor.
+2. Regenerate the notebook(s):
    ```bash
-   vim lab1-introduction-setup.md
-   # or
-   code lab1-introduction-setup.md
+   resources/sync-notebooks.sh                                # all labs
+   resources/sync-notebooks.sh 02-monitoring-and-observability.md   # one lab
+   ```
+   This needs `jupytext` (`pip install jupytext`).
+3. Test the changed cells on a Brev instance (see *Testing* below).
+4. Commit the `.md` and `.ipynb` files together:
+   ```bash
+   git add 0*-*.md 0*-*.ipynb
    ```
 
-2. **Sync to notebook**
-   ```bash
-   jupytext --sync lab1-introduction-setup.md
-   ```
-   Or use the helper script:
-   ```bash
-   ./sync-notebooks.sh
-   ```
+The generated notebooks contain **no outputs**, so diffs stay small. If you run a notebook in JupyterLab and save it, the outputs are saved into the `.ipynb`: run `resources/sync-notebooks.sh` again before committing.
 
-3. **Open in Jupyter** and run cells
-   ```bash
-   jupyter lab
-   ```
+## How Markdown becomes notebook cells
 
-4. **Commit changes** - outputs are automatically stripped!
-   ```bash
-   git add lab1-introduction-setup.md lab1-introduction-setup.ipynb
-   git commit -m "Update lab1 content"
-   ```
+| In the `.md` file | In the notebook |
+|-------------------|-----------------|
+| Text, headings, tables | Markdown cell |
+| A ` ```bash ` fence | Code cell starting with `%%bash`: the cell runs as a shell script |
+| A ` ```python ` fence | Python code cell |
+| A plain ` ``` ` fence (or ` ```yaml `, ` ```text `) | Stays inside the markdown cell as read-only text: use it for example output, YAML excerpts and diagrams |
 
-### Option B: Edit Notebook Directly
+Other fence languages (for example `sh`, `html`, `javascript`) can also turn into runnable cells, so stick to the four above.
 
-1. **Open and edit in Jupyter**
-   ```bash
-   jupyter lab
-   ```
+The YAML header at the top of each `.md` file holds the Jupytext settings. Keep it.
 
-2. **Save in Jupyter** - Jupytext auto-syncs to `.md` if configured
+## Conventions for lab cells
 
-3. **Before committing**, sync manually to be safe:
-   ```bash
-   jupytext --sync lab1-introduction-setup.ipynb
-   ```
+- **Every `%%bash` cell is a new shell.** Variables don't carry over between cells, so each cell sets what it needs with a default, e.g. `export NAMESPACE=${NAMESPACE:-dynamo}`.
+- **Python cells share state** within a lab (helpers defined in one cell are used in later cells). Say so in the text when a cell depends on an earlier one.
+- **Show success clearly.** End checks with a `✅ ...` or `❌ ...` line that says what to do next.
+- **Nothing long-running in cells.** Waits have a timeout and print progress. Benchmarks run in a terminal (`resources/run-benchmark.sh`).
+- **Write files to `artifacts/`** (gitignored), so students can open what the lab generated in the file browser.
+- **Explain before doing.** Every step says what it does and why, then shows the command, then says what to look for in the output.
+- **No secrets.** The labs need no NGC key and no Hugging Face token (the model is public). Never print a token.
+- **`python3 -c` in bash cells runs the system Python (3.10).** Don't put backslashes inside f-string braces there; that needs Python 3.12.
 
-4. **Commit** - nbstripout automatically strips outputs
-   ```bash
-   git add lab1-introduction-setup.md lab1-introduction-setup.ipynb
-   git commit -m "Update lab1 content"
-   ```
+## Testing
 
-## Quick Commands
+Run each changed lab top to bottom on a fresh instance. To run a whole notebook unattended from a terminal on the instance:
 
 ```bash
-# Sync specific file
-jupytext --sync lab1-introduction-setup.md
-
-# Sync all paired files
-jupytext --sync lab1-*.md
-
-# Convert notebook to markdown (one-time)
-jupytext --to md lab1-introduction-setup.ipynb
-
-# Convert markdown to notebook (one-time)
-jupytext --to ipynb lab1-introduction-setup.md
-
-# Check if files are in sync
-jupytext --test lab1-introduction-setup.md
-
-# Manually strip outputs from notebook
-nbstripout lab1-introduction-setup.ipynb
+cd ~/dynamo-grove-brev
+jupyter nbconvert --to notebook --execute --ExecutePreprocessor.timeout=1800 \
+    --output-dir /tmp/executed 01-dynamo-deployment-guide.ipynb
 ```
 
-## Verification
+`nbconvert` stops at the first cell that fails. Checks that print `❌` don't fail the cell, so also scan the outputs:
 
-Check that nbstripout is active:
 ```bash
-git config --get filter.nbstripout.clean
-# Should output: jupyter nbconvert --stdin --stdout --to=notebook --ClearOutputPreprocessor.enabled=True ...
+python3 - /tmp/executed/01-dynamo-deployment-guide.ipynb <<'EOF'
+import json, sys
+cells = json.load(open(sys.argv[1]))["cells"]
+for number, cell in enumerate(cells, 1):
+    for output in cell.get("outputs", []):
+        text = "".join(output.get("text", ""))
+        for line in text.splitlines():
+            if "❌" in line or "⚠️" in line:
+                print(f"cell {number}: {line}")
+EOF
 ```
 
-## Troubleshooting
-
-**Files out of sync?**
-```bash
-# Force sync from .md to .ipynb
-jupytext --sync lab1-introduction-setup.md
-
-# Or from .ipynb to .md
-jupytext --sync lab1-introduction-setup.ipynb
-```
-
-**Output still being committed?**
-```bash
-# Verify nbstripout is installed
-nbstripout --status
-```
-
-**Need to see what changed?**
-```bash
-# Compare .md files (clean diffs)
-git diff lab1-introduction-setup.md
-```
+Labs build on each other (Lab 2 uses the Lab 1 deployment; Lab 3 replaces it), so run them in order. The benchmark steps run in a terminal and are not part of the notebook run.

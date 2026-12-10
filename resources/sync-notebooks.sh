@@ -1,24 +1,32 @@
 #!/bin/bash
-# Sync FROM markdown TO notebook (markdown is authoritative)
-# 
-# Usage:
-#   ./sync-notebooks.sh           - Sync all paired notebooks
-#   ./sync-notebooks.sh <file>    - Sync specific file
+# Regenerate the lab notebooks (.ipynb) from their markdown sources (.md).
+# The markdown files are authoritative; never edit the .ipynb files directly.
+#
+# Usage (from anywhere in the repo):
+#   resources/sync-notebooks.sh                                # all labs
+#   resources/sync-notebooks.sh 01-dynamo-deployment-guide.md  # one lab
 
-set -e
+set -euo pipefail
 
-if [ -z "$1" ]; then
-    echo "🔄 Syncing all notebooks FROM markdown..."
-    jupytext --to notebook lab1-*.md
-    echo "✓ All notebooks synced from markdown"
-else
-    echo "🔄 Syncing $1 FROM markdown..."
-    jupytext --to notebook "$1"
-    echo "✓ Synced $1 from markdown"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_DIR"
+
+if ! command -v jupytext &> /dev/null; then
+    echo "❌ jupytext not found. Install it with: pip install jupytext"
+    exit 1
 fi
 
+if [ $# -eq 0 ]; then
+    FILES=(0[0-9]-*.md)
+else
+    FILES=("$@")
+fi
+
+for f in "${FILES[@]}"; do
+    echo "🔄 $f -> ${f%.md}.ipynb"
+    jupytext --to notebook "$f"
+done
+
 echo ""
-echo "💡 Tips:"
-echo "  - Edit the .md file (markdown is authoritative)"
-echo "  - Run this script to update the .ipynb from .md"
-echo "  - nbstripout will strip outputs before git commit"
+echo "✓ Notebooks regenerated from markdown"
+echo "💡 Commit the .md and .ipynb files together"

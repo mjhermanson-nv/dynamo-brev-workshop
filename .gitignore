@@ -29,3 +29,8 @@ Thumbs.db
 
 # Cloned repositories (for reference)
 .dynamo-reference/
+
+# Lab outputs: generated manifests, downloaded Helm charts, benchmark results
+artifacts/
+resources/artifacts/
+*.tgz

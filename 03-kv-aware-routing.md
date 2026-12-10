@@ -4,851 +4,754 @@ jupyter:
     cell_metadata_filter: -all
     formats: ipynb,md
     main_language: python
-    notebook_metadata_filter: jupytext,-kernelspec,-widgets,-language_info
+    notebook_metadata_filter: kernelspec,jupytext,-widgets,-language_info
     text_representation:
       extension: .md
       format_name: markdown
       format_version: '1.3'
       jupytext_version: 1.18.1
+  kernelspec:
+    display_name: Python 3 (ipykernel)
+    language: python
+    name: python3
 ---
 
-# Lab 3: KV-Aware Routing with Data-Parallel Workers
+# Lab 3: KV-Aware Routing
 
 ## Overview
 
-In this lab, you'll learn about **KV-aware routing**, an intelligent load balancing feature that routes requests to workers based on their cached data. Unlike simple round-robin routing, KV-aware routing tracks which workers have already processed similar prompts and directs new requests to workers with matching cached blocks. This dramatically reduces the time to first token (TTFT) for repeated or similar queries.
+In Lab 1 you split one request's work across two GPUs (disaggregation). In this lab you'll use the two GPUs differently: as two **identical workers**, each doing the full job for the requests it gets. That is the most common way to scale out LLM serving, and it raises a question: *which worker should get each request?*
 
-**The Architecture:**
-- **2 Independent Workers** (GPUs 0-1): Each handles full inference (prefill + decode)
-- **KV-Aware Router**: Tracks which worker has cached which prompt prefixes
-- **NATS Message Bus**: Coordinates cache state across workers
-- Each worker stores its own local KV cache and publishes cache events to NATS
+LLMs can skip work for any part of a prompt they have seen recently (the **prefix cache**), but each worker only remembers what *it* has processed. Dynamo's **KV-aware router** keeps track of what every worker has cached and sends each request where it will be cheapest to serve. You'll watch it make those decisions, measure the difference against simple round-robin, and see it under load in Grafana.
 
-**How KV-Aware Routing Works:**
-1. Request with prompt "Explain quantum computing" arrives
-2. Router checks: No worker has this cached → sends to Worker 1
-3. Worker 1 processes request and caches the prefill computation
-4. Worker 1 publishes cache event to NATS: "I have blocks for 'Explain quantum computing'"
-5. Router updates its tracking: Worker 1 has those cached blocks
-6. Next request: "Explain quantum computing in simple terms" arrives
-7. Router sees: Worker 1 has cached blocks for "Explain quantum computing" → sends to Worker 1
-8. Worker 1 reuses cached prefill blocks → much faster TTFT!
+```
+                             requests (port 30100)
+                                     │
+                                     ▼
+                   ┌───────────────────────────────────┐
+                   │  Frontend + KV router              │  keeps an index of which worker
+                   │  (DYN_ROUTER_MODE=kv)              │  has cached which prompt prefixes
+                   └──────┬─────────────────────▲──────┘
+            "send this    │                     │  KV events: "I stored these blocks",
+             request to   │                     │             "I removed those blocks"
+             worker 2"    ▼                     │
+              ┌──────────────────┐   ┌──────────────────┐
+              │ Worker 1 (GPU 0) │   │ Worker 2 (GPU 1) │   identical vLLM workers,
+              │ prefill + decode │   │ prefill + decode │   each with its own KV cache
+              └──────────────────┘   └──────────────────┘
+```
 
-**Why This Matters:**
-When users ask variations of similar questions, the router intelligently directs requests to workers that have already cached related computations. This avoids redundant prefill work and reduces time-to-first-token for cache-friendly workloads.
-
-**When to use KV-aware routing:**
-- Chatbots with conversation history (similar context across turns)
-- Document Q&A systems (multiple questions about the same document)
-- Batch processing with shared system prompts
-- Any workload where prompt prefixes are repeated across requests
-
-**Prerequisites**: Complete Lab 1 (Dynamo Deployment) and Lab 2 (Monitoring)
+**What you'll learn**
+- 🎓 How **prefix caching** lets an engine skip recomputing a prompt's beginning, and how to see it in the API response
+- 🎓 Why several workers behind a simple load balancer waste their caches
+- 🎓 How Dynamo's router learns each worker's cache contents (**KV events**) and scores workers (**cost = prefill work + decode load**)
+- 🎓 How to compare routing strategies with a controlled experiment, and why results under load can differ
+- 🎓 When to choose aggregated workers, KV-aware routing or disaggregation
 
 **Duration**: ~60 minutes
 
-**Note**: Requires 2 GPUs. If Lab 1 is still running, you'll need to clean it up first.
+**Prerequisites**: Labs 1 and 2. This lab **replaces** the Lab 1 deployment, because it needs both GPUs.
 
 ---
 
-## Section 1: Understanding KV-Aware Routing
+## Background: Four Ideas You Need for This Lab
 
-### What is KV-Aware Routing?
+**1. Blocks and prefix caching.** vLLM stores the KV cache in **blocks** of 16 tokens. Each block is identified by a hash of its own tokens *and of all the tokens before it*. So two prompts share cached blocks only for an identical **prefix** (beginning): the same system prompt, the same document, the same earlier turns of a conversation. When a new prompt starts with blocks that are still in GPU memory, vLLM reuses them instead of recomputing them. This is **prefix caching**, and it is on by default. The API reports it in `usage.prompt_tokens_details.cached_tokens`.
 
-Traditional load balancers distribute requests randomly or in round-robin fashion across workers, treating all workers as identical. But large language models cache intermediate computations (the "KV cache") to avoid reprocessing tokens they've already seen. **KV-aware routing** leverages this by tracking which workers have which cached blocks and intelligently routing requests to workers that can reuse cached data.
-
-**Example Scenario:**
-1. User asks: "Explain quantum computing" → Router sends to Worker 1
-2. Worker 1 processes the prompt and caches it
-3. User follows up: "Explain quantum computing in simple terms" → Router notices the shared prefix and sends to Worker 1
-4. Worker 1 reuses the cached computation for "Explain quantum computing", only processes the new part
-5. Result: **Much faster** time-to-first-token (TTFT)
-
-### How KV-Aware Routing Works
-
-**Architecture:**
 ```
-┌──────────┐  ┌──────────┐
-│ Worker 1 │  │ Worker 2 │  (Data-parallel: identical workers)
-└────┬─────┘  └────┬─────┘
-     │             │
-     └─────────────┘
-            │ Publish cache events
-            ↓
-   ┌────────────────┐
-   │  NATS Server   │  (Message bus for cache coordination)
-   │  (Message Bus) │
-   └────────┬───────┘
-            │ Subscribe to events
-            ↓
-   ┌────────────────┐
-   │  KV Router     │  (Tracks which worker has which cached blocks)
-   │ (Global Index) │
-   └────────────────┘
-            ↓
-   Routes requests to workers with matching cached prefixes
+prompt 1:   [ document A .................................... ][ question 1 ]
+prompt 2:   [ document A .................................... ][ question 2 ]
+             └───── same tokens → same block hashes → reused ──┘└─ computed ─┘
 ```
 
-**The Flow:**
-1. **Request arrives**: "Explain quantum computing"
-2. **Router checks cache index**: No worker has this cached → picks Worker 1
-3. **Worker 1 processes**: Creates KV cache blocks 0-5
-4. **Worker 1 publishes to NATS**: "I cached blocks 0-5 for prefix 'Explain quantum computing'"
-5. **Router updates index**: Worker 1 has these blocks
-6. **Next request arrives**: "Explain quantum computing in simple terms"
-7. **Router checks cache index**: Worker 1 has matching prefix → routes to Worker 1
-8. **Worker 1 reuses cache**: Blocks 0-5 already computed, only processes new tokens
+**2. Several workers, several separate caches.** To serve more users, you run several identical workers. This is **data parallelism**: each worker has a full copy of the model on its own GPU, and its own KV cache. A simple load balancer such as round-robin doesn't know what each cache holds. With 2 workers, a follow-up question about document A lands on a worker that has never seen A about half of the time. With 8 workers that happens 7 times out of 8. Every such **miss** recomputes the whole document, and the same document ends up cached on several workers, which wastes GPU memory.
 
-**Why NATS?** Kubernetes provides service discovery (which workers exist) but not cache coordination (what's cached where). NATS handles thousands of cache events per second with low latency.
+**3. The KV-aware router.** Dynamo's router keeps track of what each worker has cached:
+- Whenever a worker's vLLM engine stores or removes a KV block, the worker publishes a **KV event** ("worker 2 stored blocks with hashes h1, h2, h3...").
+- The router, which runs inside the frontend, applies these events to a **global index**: a prefix tree of block hashes that answers "how many leading blocks of this prompt does each worker already have?"
+- For every request it computes a **cost** for each worker and picks the cheapest:
 
-### When KV-Aware Routing Helps
+```
+cost  =  prefill blocks                                 +  decode blocks
+         prompt blocks this worker would still have         KV blocks this worker would be holding
+         to compute (prompt minus its cached prefix),       for running requests, including this
+         plus prefill work already queued on it             one (a measure of how busy it is)
+```
 
-**Best for:**
-- ✅ Chatbots and conversational AI (repeated system prompts, conversation history)
-- ✅ Document Q&A (same document, different questions)
-- ✅ Batch processing with shared prefixes
-- ✅ Code assistants (repeatedly analyzing same files)
+A cache hit makes the prefill part small; a busy worker makes the decode part large. So the router is a **cost optimizer**, not a "sticky" rule: it balances cache reuse against load.
 
-**Not ideal for:**
-- ⚠️ Completely unique prompts every time
-- ⚠️ Single worker deployments (no routing decisions to make)
-- ⚠️ Very short contexts (cache overhead exceeds benefit)
-
-### Understanding Multi-GPU/Multi-Node Benefits
-
-**In this lab (single node, 2 GPUs):**
-- Each GPU runs a separate worker
-- Router can direct requests to the worker with the best KV cache match
-- Workers store their own local KV cache (no transfer between workers in data-parallel mode)
-
-> **💡 Note: Production Multi-Node Deployments**
-> 
-> In production environments with multiple nodes:
-> - Scale workers across nodes for higher throughput
-> - Deploy multiple frontend replicas for high availability
-> - Kubernetes Services automatically load balance across frontend replicas
-> - KV-aware routing works across nodes via NATS coordination
+**4. No NATS in Dynamo 1.x.** Earlier Dynamo releases carried KV events over a NATS message bus, which you had to install. In Dynamo 1.7 each worker forwards its engine's events over Dynamo's **event plane** (direct ZMQ connections to the routers), and the router finds the workers through Kubernetes. There is nothing extra to install.
 
 ---
 
-## Section 2: Deploy NATS for Cache Coordination
+## Section 1: Free the GPUs
 
-Now that you understand how KV-aware routing works, let's deploy NATS to enable cache coordination between workers and the router.
+### Objectives
+- See which pods hold the GPUs
+- Remove the Lab 1 deployment so this lab can use both GPUs
 
-### Step 1: Add NATS Helm Repository
+### Step 1: Lab Variables and GPU Usage
 
-```bash
-# Add NATS Helm repository
-echo "Adding NATS Helm repository..."
-helm repo add nats https://nats-io.github.io/k8s/helm/charts/
-helm repo update
-
-echo "✓ NATS repository added"
-```
-
-### Step 2: Install NATS with JetStream
-
-JetStream provides persistent event storage, allowing routers to recover cache state after restarts.
+A GPU assigned to a pod is reserved for it until the pod stops, even when it's idle. Kubernetes keeps reporting the node's *allocatable* GPUs as 2 either way, so to see what's free you have to look at which pods have claimed one.
 
 ```bash
-# Create namespace for NATS
-kubectl create namespace nats-system --dry-run=client -o yaml | kubectl apply -f -
-
-# Create NATS values file with JetStream configuration
-cat > /tmp/nats-values.yaml <<EOF
-nats:
-  jetstream:
-    enabled: true
-    fileStore:
-      enabled: true
-      dir: /data
-      pvc:
-        enabled: true
-        size: 10Gi
-
-config:
-  merge:
-    jetstream:
-      max_file_store: 10737418240  # 10GB in bytes
-      store_dir: /data
-EOF
-
-# Install NATS with JetStream enabled
-echo "Installing NATS with JetStream..."
-helm upgrade --install nats nats/nats \
-  --namespace nats-system \
-  --values /tmp/nats-values.yaml \
-  --wait
-
-echo "✓ NATS installed successfully"
-echo "  Connection: nats://nats.nats-system:4222"
-echo "  JetStream: Enabled with 10Gi file storage"
-```
-
-### Step 3: Verify NATS Deployment
-
-```bash
-# Check NATS pods
-echo "Checking NATS deployment..."
-kubectl get pods -n nats-system
-
-echo ""
-echo "Checking NATS service..."
-kubectl get svc -n nats-system
-
-echo ""
-echo "Expected output:"
-echo "  - Pod: nats-0 (1/1 Running)"
-echo "  - Service: nats (ClusterIP, port 4222)"
-```
-
-### Step 4: Test NATS Connectivity (Optional)
-
-```bash
-# Quick connectivity test using nats-box
-echo "Testing NATS connectivity..."
-
-# Create a test Job
-kubectl apply -f - <<EOF
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: nats-test
-  namespace: nats-system
-spec:
-  ttlSecondsAfterFinished: 30
-  template:
-    spec:
-      containers:
-      - name: nats-box
-        image: natsio/nats-box:latest
-        command:
-        - nats
-        - pub
-        - -s
-        - nats://nats.nats-system:4222
-        - test
-        - "Hello from NATS test"
-      restartPolicy: Never
-  backoffLimit: 2
-EOF
-
-# Wait for job to complete
-echo "Waiting for test to complete..."
-kubectl wait --for=condition=complete --timeout=30s job/nats-test -n nats-system 2>/dev/null
-
-if [ $? -eq 0 ]; then
-    echo ""
-    echo "✓ NATS connectivity test successful"
-    echo "  Published test message to NATS server"
-else
-    echo ""
-    echo "⚠️ NATS connectivity test failed or timed out"
-    kubectl logs -n nats-system job/nats-test 2>/dev/null
-fi
-
-# Cleanup will happen automatically after 30 seconds (ttlSecondsAfterFinished)
-```
-
----
-
-## Section 3: Environment Setup
-
-### Step 1: Set Environment Variables
-
-```bash
-# Set environment variables (use defaults if not already set)
-export RELEASE_VERSION=${RELEASE_VERSION:-0.8.0}
+export RELEASE_VERSION=${RELEASE_VERSION:-1.7.1}
 export NAMESPACE=${NAMESPACE:-dynamo}
-export CACHE_PATH=${CACHE_PATH:-/data/huggingface-cache}
-
-# Get node IP
+export MODEL=${MODEL:-nvidia/Llama-3.1-Nemotron-Nano-8B-v1}
 NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
 
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "🌲 Lab 3: KV-Aware Routing Configuration"
+echo "🔀 Lab 3: KV-Aware Routing"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "  Release Version:  $RELEASE_VERSION"
+echo "  Dynamo version:   $RELEASE_VERSION"
 echo "  Namespace:        $NAMESPACE"
-echo "  Node IP:          $NODE_IP"
-echo "  NATS:             nats://nats.nats-system:4222"
-echo ""
-echo "✓ Environment configured for KV-aware routing"
+echo "  Model:            $MODEL"
+echo "  Model API:        http://$NODE_IP:30100"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo ""
+TOTAL=$(kubectl get nodes -o jsonpath='{.items[0].status.allocatable.nvidia\.com/gpu}')
+echo "=== Pods holding a GPU (of $TOTAL on this node) ==="
+kubectl get pods -A --field-selector=status.phase=Running \
+    -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\t"}{.spec.containers[*].resources.limits.nvidia\.com/gpu}{"\n"}{end}' \
+    | awk -F'\t' '$2 != "" {print "  " $1 "  (" $2 " GPU)"; used += $2} END {print ""; print "GPUs in use: " used + 0}'
 ```
 
----
+### Step 2: Remove the Lab 1 Deployment
 
-## Pre-Deployment: Check GPU Availability
-
-
-### Step 1: Check Current GPU Usage
+Deleting the `DynamoGraphDeployment` is enough: the operator deletes everything it created for it (pods, services, discovery records). The Dynamo platform and the `vllm-frontend-nodeport` service stay; you'll point that service at the new deployment.
 
 ```bash
 export NAMESPACE=${NAMESPACE:-dynamo}
 
-echo "=== Checking GPU Availability ==="
-echo ""
-echo "Total GPUs on this node:"
-kubectl get nodes -o custom-columns=NAME:.metadata.name,GPUs:.status.capacity.nvidia\\.com/gpu
-
-echo ""
-echo "Currently allocated GPUs:"
-kubectl get pods -A -o json | jq -r '.items[] | select(.spec.containers[].resources.limits."nvidia.com/gpu" != null) | "\(.metadata.namespace)/\(.metadata.name): \(.spec.containers[].resources.limits."nvidia.com/gpu") GPU(s)"'
-
-echo ""
-echo "GPU requests by namespace:"
-kubectl get pods -A -o json | jq -r '.items | group_by(.metadata.namespace) | .[] | "\(.[0].metadata.namespace): \([.[] | .spec.containers[].resources.limits."nvidia.com/gpu" // "0"] | add) GPU(s)"' | grep -v ": 0 GPU"
-```
-
-### Step 2: Delete Lab 1 Deployment (If Still Running)
-
-**⚠️ WARNING**: If the Lab 1 model deployment is still running, you MUST delete it first to free GPUs for Lab 3.
-
-Lab 3 requires:
-- **2 GPUs** for 2 data-parallel workers (1 GPU each)
-
-If you have only 2 GPUs total and Lab 1's deployment is using them, delete it:
-
-```bash
-export NAMESPACE=${NAMESPACE:-dynamo}
-
-echo "Checking for Lab 1 deployment..."
-if kubectl get dynamographdeployment vllm-disagg-router -n $NAMESPACE &>/dev/null; then
-    echo ""
-    echo "⚠️  Lab 1 deployment (vllm-disagg-router) is still running!"
-    echo "   Deleting it to free GPUs for Lab 3..."
-    echo ""
-    
-    # Delete the deployment
-    kubectl delete dynamographdeployment vllm-disagg-router -n $NAMESPACE
-    kubectl delete svc vllm-frontend-nodeport -n $NAMESPACE 2>/dev/null || true
-    
-    echo ""
-    echo "✓ Lab 1 deployment deleted - waiting for pods to terminate..."
-    kubectl wait --for=delete pod -l nvidia.com/dynamo-graph-deployment-name=vllm-disagg-router -n $NAMESPACE --timeout=60s 2>/dev/null || true
-    
-    echo "✓ GPUs freed for Lab 3"
+if kubectl get dgd vllm-disagg -n $NAMESPACE &>/dev/null; then
+    kubectl delete dgd vllm-disagg -n $NAMESPACE
+    echo "Waiting for its pods to stop (this releases the GPUs)..."
+    kubectl wait --for=delete pod -l nvidia.com/dynamo-graph-deployment-name=vllm-disagg -n $NAMESPACE --timeout=180s 2>/dev/null || true
 else
-    echo "✓ Lab 1 deployment not found - GPUs should be available"
+    echo "vllm-disagg is not running (already deleted)"
+fi
+
+echo ""
+kubectl get pods -n $NAMESPACE
+echo ""
+if kubectl get pods -n $NAMESPACE -l nvidia.com/dynamo-graph-deployment-name=vllm-disagg --no-headers 2>/dev/null | grep -q .; then
+    echo "⚠️  Some vllm-disagg pods are still stopping. Run this cell again in 30 seconds."
+else
+    echo "✅ Both GPUs are free"
 fi
 ```
 
-### Step 3: Verify GPUs Are Available
-
-After deleting Lab 1's deployment (if needed), verify GPUs are free:
-
-```bash
-echo "=== Final GPU Check ==="
-kubectl get nodes -o custom-columns=NAME:.metadata.name,TOTAL:.status.capacity.nvidia\\.com/gpu,ALLOCATABLE:.status.allocatable.nvidia\\.com/gpu
-
-echo ""
-echo "If ALLOCATABLE shows 2 GPUs, you're ready for Lab 3!"
-echo "If ALLOCATABLE shows 0, pods are still terminating - wait 30 seconds and re-run."
-```
-
 ---
 
-## Section 4: Deploy Data-Parallel Workers with KV-Aware Routing
+## Section 2: Deploy Two Workers Behind the KV Router
 
-Now let's deploy 2 identical workers with a KV-aware router that uses NATS for cache coordination.
+### Objectives
+- Write a `DynamoGraphDeployment` with two aggregated workers and a KV-aware frontend
+- Point port 30100 at it, and check that the router receives the workers' KV events
 
-### Step 1: Create Data-Parallel Deployment with KV-Aware Routing
+### Step 1: Write the Manifest
+
+Compare this manifest with Lab 1's `vllm-disagg.yaml`:
+
+| Field | Meaning |
+|-------|---------|
+| `type: worker` | An **aggregated** worker: it handles both prefill and decode for its requests (in Lab 1 the types were `prefill` and `decode`) |
+| `replicas: 2` | Two identical workers, one GPU each. The operator creates one Kubernetes Deployment with 2 pods |
+| `DYN_ROUTER_MODE: kv` | Makes the frontend's router KV-aware. Other modes include `round-robin` (the default), `random` and `least-loaded` |
+| `--kv-events-config` | Tells vLLM to publish an event for every KV block it stores or removes (`enable_kv_cache_events`). The events go to a ZMQ socket inside the pod (`publisher: zmq`, port 20080), where the Dynamo worker process picks them up and forwards them to the router |
+
+The workers keep vLLM's default 16-bit KV cache (no `--kv-cache-dtype fp8`). Aggregated workers never send their KV cache to another pod, and that transfer was the main reason for FP8 in Lab 1.
+
+The router mode comes from the variable `ROUTER_MODE` (default `kv`), so you can generate the same manifest with a different mode later.
 
 ```bash
-export RELEASE_VERSION=${RELEASE_VERSION:-0.8.0}
-export NAMESPACE=${NAMESPACE:-dynamo}
+export RELEASE_VERSION=${RELEASE_VERSION:-1.7.1}
+export CACHE_PATH=${CACHE_PATH:-/data/huggingface-cache}
+export MODEL=${MODEL:-nvidia/Llama-3.1-Nemotron-Nano-8B-v1}
+export ROUTER_MODE=${ROUTER_MODE:-kv}
+mkdir -p artifacts
 
-# Create deployment with KV-aware routing
-echo "Creating data-parallel deployment with KV-aware routing..."
-
-cat <<EOF | kubectl apply -f -
-apiVersion: nvidia.com/v1alpha1
+cat > artifacts/vllm-agg-router.yaml <<EOF
+apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:
-  name: vllm-kv-demo
-  namespace: ${NAMESPACE}
+  name: vllm-agg-router
 spec:
-  services:
-    Frontend:
-      componentType: frontend
-      replicas: 1
-      extraPodSpec:
-        mainContainer:
+  components:
+  # ── Frontend: HTTP API + router. DYN_ROUTER_MODE selects how workers are chosen ──
+  - name: Frontend
+    type: frontend
+    replicas: 1
+    podTemplate:
+      spec:
+        containers:
+        - name: main
           image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:${RELEASE_VERSION}
-          command:
-            - /bin/sh
-            - -c
-          args:
-            - |
-              python3 -m dynamo.frontend \\
-                --http-port 8000 \\
-                --router-mode kv \\
-                --kv-overlap-score-weight 1.0
           env:
-            - name: NATS_SERVER
-              value: "nats://nats.nats-system:4222"
-            - name: DYN_LOG
-              value: info
-    VllmWorker:
-      envFromSecret: hf-token-secret
-      componentType: worker
-      replicas: 2
-      resources:
-        limits:
-          gpu: "1"
-      envs:
-        - name: DYN_LOG
-          value: info
-        - name: NATS_SERVER
-          value: "nats://nats.nats-system:4222"
-      extraPodSpec:
-        volumes:
-        - name: local-model-cache
-          hostPath:
-            path: /data/huggingface-cache
-            type: DirectoryOrCreate
-        mainContainer:
+          - name: DYN_ROUTER_MODE
+            value: ${ROUTER_MODE}
+
+  # ── Two identical workers, each doing prefill AND decode on its own GPU ─────────
+  - name: worker
+    type: worker
+    replicas: 2
+    podTemplate:
+      spec:
+        containers:
+        - name: main
           image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:${RELEASE_VERSION}
-          securityContext:
-            capabilities:
-              add:
-                - IPC_LOCK
-          volumeMounts:
-          - name: local-model-cache
-            mountPath: /root/.cache
-          workingDir: /workspace/components/backends/vllm
-          command:
-            - /bin/sh
-            - -c
+          workingDir: /workspace/examples/backends/vllm
+          command: ["python3", "-m", "dynamo.vllm"]
           args:
-            - python3 -m dynamo.vllm --model Qwen/Qwen2.5-1.5B-Instruct --tensor-parallel-size 1 --enable-prefix-caching --enable-local-indexer true
+          - --model
+          - ${MODEL}
+          - --kv-events-config
+          - '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:20080","enable_kv_cache_events":true}'
+          env:
+          - name: HF_HOME
+            value: ${CACHE_PATH}
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+          volumeMounts:
+          - name: hf-cache
+            mountPath: ${CACHE_PATH}
+        volumes:
+        - name: hf-cache
+          hostPath:
+            path: ${CACHE_PATH}
+            type: DirectoryOrCreate
 EOF
 
-echo ""
-echo "✓ Data-parallel deployment created with KV-aware routing"
-echo "  Deployment: vllm-kv-demo"
-echo "  Workers: 2 (identical, data parallel)"
-echo "  Router Mode: kv (cache-aware)"
-echo "  NATS: nats://nats.nats-system:4222"
+echo "✅ Wrote artifacts/vllm-agg-router.yaml (router mode: ${ROUTER_MODE})"
 ```
 
-**Key Configuration Flags:**
+### Step 2: Deploy and Wait
 
-**Frontend:**
-- `--router-mode kv`: Enables KV-aware routing
-- `--kv-overlap-score-weight 1.0`: Balances cache hits vs load distribution
-- `NATS_SERVER`: Connection to NATS for subscribing to cache events
-
-**Workers:**
-- `--enable-prefix-caching`: Enables cache block tracking and event publishing
-- `NATS_SERVER`: Where to publish cache events
-- `--tensor-parallel-size 1`: Each worker uses 1 GPU (not splitting model)
-
-### Step 2: Create NodePort Service
+The workers load the model from the shared cache you filled in Lab 1, so this takes 1-2 minutes.
 
 ```bash
-export NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
 export NAMESPACE=${NAMESPACE:-dynamo}
 
-# Create NodePort service
-cat <<EOF | kubectl apply -f -
+kubectl apply -f artifacts/vllm-agg-router.yaml -n $NAMESPACE
+echo ""
+
+START=$(date +%s)
+for i in $(seq 1 60); do
+    READY=$(kubectl get dgd vllm-agg-router -n $NAMESPACE -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
+    ELAPSED=$(( $(date +%s) - START ))
+    if [ "$READY" = "True" ]; then
+        echo "✅ vllm-agg-router is Ready after ${ELAPSED}s"
+        break
+    fi
+    echo "[${ELAPSED}s] waiting... (READY 0/1 means the model is still loading)"
+    kubectl get pods -n $NAMESPACE -l nvidia.com/dynamo-graph-deployment-name=vllm-agg-router --no-headers 2>/dev/null | awk '{printf "    %-58s %-6s %s\n", $1, $2, $3}'
+    sleep 15
+done
+
+echo ""
+kubectl get pods -n $NAMESPACE -l nvidia.com/dynamo-graph-deployment-name=vllm-agg-router -L nvidia.com/dynamo-component-type
+if [ "$READY" != "True" ]; then
+    echo ""
+    echo "⚠️  Not ready after 15 minutes. If pods are Pending, check that Section 1 freed both GPUs."
+fi
+```
+
+### Step 3: Point Port 30100 at the New Deployment
+
+The NodePort service from Lab 1 still selects pods of `vllm-disagg`, which no longer exist. Applying the same service with a new selector moves port 30100 to the new frontend, so the AIPerf script keeps working unchanged.
+
+```bash
+export NAMESPACE=${NAMESPACE:-dynamo}
+NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+
+cat > artifacts/frontend-nodeport-lab3.yaml <<EOF
 apiVersion: v1
 kind: Service
 metadata:
-  name: vllm-kv-frontend-np
-  namespace: ${NAMESPACE}
+  name: vllm-frontend-nodeport
 spec:
   type: NodePort
   selector:
-    nvidia.com/dynamo-component: Frontend
-    nvidia.com/dynamo-graph-deployment-name: vllm-kv-demo
+    nvidia.com/dynamo-component-type: frontend
+    nvidia.com/dynamo-graph-deployment-name: vllm-agg-router    # was vllm-disagg in Lab 1
   ports:
-  - port: 8000
+  - name: http
+    port: 8000
     targetPort: 8000
-    nodePort: 30200
-    protocol: TCP
-    name: http
+    nodePort: 30100
 EOF
+kubectl apply -f artifacts/frontend-nodeport-lab3.yaml -n $NAMESPACE
 
+for i in $(seq 1 30); do
+    curl -sf -m 5 http://$NODE_IP:30100/v1/models | grep -q Nemotron && break
+    sleep 2
+done
 echo ""
-echo "✓ NodePort service created on port 30200"
-echo "  Access at: http://$NODE_IP:30200"
+curl -s http://$NODE_IP:30100/v1/models | python3 -m json.tool
 ```
 
-### Step 3: Wait for Deployment
+### Step 4: Check That the Router Is Connected to the Workers
+
+Two sets of log lines show the event pipeline being set up:
+- **Worker**: vLLM is configured to publish KV events over ZMQ (`kv_events_config`), and the worker starts its publisher.
+- **Frontend**: the router discovers the workers through Kubernetes (EndpointSlices and `DynamoWorkerMetadata` objects) and sets up the ZMQ event plane. There is no NATS anywhere.
+
+You may also see two warnings in the frontend log that are safe to ignore here: one about CPU affinity spanning NUMA nodes (it matters for very high request rates), and one announcing that Dynamo 1.8 will change the default KV cost function.
 
 ```bash
-# Wait for pods to be ready
-echo "Waiting for deployment..."
-echo "This may take 2-3 minutes for model download and initialization..."
-echo ""
-
 export NAMESPACE=${NAMESPACE:-dynamo}
+WORKER=$(kubectl get pods -n $NAMESPACE -l nvidia.com/dynamo-graph-deployment-name=vllm-agg-router,nvidia.com/dynamo-component-type=worker -o jsonpath='{.items[0].metadata.name}')
+FRONTEND=$(kubectl get pods -n $NAMESPACE -l nvidia.com/dynamo-graph-deployment-name=vllm-agg-router,nvidia.com/dynamo-component-type=frontend -o jsonpath='{.items[0].metadata.name}')
 
-# Wait for pods to be ready
-kubectl wait --for=condition=ready --timeout=300s \
-  pods -l nvidia.com/dynamo-graph-deployment-name=vllm-kv-demo \
-  -n $NAMESPACE 2>/dev/null || echo "Pods are initializing..."
+clean() { sed 's/\x1b\[[0-9;]*m//g' | sed -E 's/^[0-9-]+T([0-9:]+)\.[0-9]+Z +[A-Z]+ +/\1  /' | cut -c1-160; }
 
+echo "━━ Worker: $WORKER ━━"
+kubectl logs $WORKER -n $NAMESPACE -c main | clean | grep -E 'update_engine_config_with_dynamo: Using kv_events_config|Starting ZMQ publisher|ZMQ PUB bound'
 echo ""
-echo "Deployment status:"
-kubectl get pods -n $NAMESPACE -l nvidia.com/dynamo-graph-deployment-name=vllm-kv-demo
-
-echo ""
-echo "Expected pods:"
-echo "  - vllm-kv-demo-frontend-xxxxx (Frontend with KV-aware router)"
-echo "  - vllm-kv-demo-vllmworker-xxxxx (Worker 1)"
-echo "  - vllm-kv-demo-vllmworker-xxxxx (Worker 2)"
-```
-
-### Step 4: Test Basic Inference
-
-```bash
-# Test the deployment
-echo "Testing inference..."
-export NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
-
-curl -s http://$NODE_IP:30200/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "Qwen/Qwen2.5-1.5B-Instruct",
-    "messages": [{"role": "user", "content": "What is AI?"}],
-    "max_tokens": 50
-  }' | jq -r '.choices[0].message.content'
-
-echo ""
-echo "✓ Deployment is serving requests"
-echo "  Router: KV-aware (tracking cache state)"
-echo "  Workers: Publishing cache events to NATS"
+echo "━━ Frontend: $FRONTEND ━━"
+kubectl logs $FRONTEND -n $NAMESPACE -c main | clean | grep -E 'Initializing Kubernetes discovery|Daemon watching|initial sync|event-plane ZMQ|HTTP server listening'
 ```
 
 ---
 
-## Section 5: Demonstrate Cache-Aware Routing
+## Section 3: Prefix Caching on One Worker
 
-Now we'll demonstrate KV-aware routing by sending requests with shared prefixes. The router should direct these to the same worker for cache reuse.
+### Objectives
+- Set up the Python helpers used in the rest of the lab
+- See prefix caching save work on a single worker
 
-### Step 1: Send Requests to Verify Routing
+### Step 1: Helper Functions
 
-```bash
-export NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+This cell defines the tools for the experiments:
+- `make_document(name, run_id)` builds a "handbook" of about 2,400 tokens. Each run gets a new `run_id`, written at the very start of the document, so documents are new every run (the workers' caches remember earlier runs for a long time).
+- `ask(document, question)` sends the document as the system message and a question as the user message, with `max_tokens: 1`. A one-token answer means the time measured is essentially the time to process the prompt (the TTFT), which is what caching speeds up.
+- `which_worker(...)` tells which worker served a request by reading each worker's request counter (`dynamo_component_requests_total`, from Lab 2) before and after.
+- `run_experiment()` asks 4 questions about each of 3 documents and prints one line per request.
 
-echo "Sending test requests to verify KV-aware routing..."
-echo ""
+> 💡 If you restart the kernel, run this cell again before the other Python cells.
 
-# Request 1
-echo "Request 1:"
-curl -s http://$NODE_IP:30200/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "Qwen/Qwen2.5-1.5B-Instruct",
-    "messages": [{"role": "user", "content": "What is quantum computing?"}],
-    "max_tokens": 30
-  }' | jq -r '.choices[0].message.content'
+```python
+import json
+import re
+import subprocess
+import time
+import urllib.request
+import uuid
 
-echo ""
-sleep 1
+NAMESPACE = "dynamo"
+DEPLOYMENT = "vllm-agg-router"
+MODEL = "nvidia/Llama-3.1-Nemotron-Nano-8B-v1"
 
-# Request 2
-echo "Request 2:"
-curl -s http://$NODE_IP:30200/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "Qwen/Qwen2.5-1.5B-Instruct",
-    "messages": [{"role": "user", "content": "What is machine learning?"}],
-    "max_tokens": 30
-  }' | jq -r '.choices[0].message.content'
 
-echo ""
-echo "✓ Routing is working (requests processed successfully)"
+def kubectl_json(*args):
+    out = subprocess.run(["kubectl", *args, "-o", "json"], capture_output=True, text=True, check=True).stdout
+    return json.loads(out)
+
+
+node = kubectl_json("get", "nodes")["items"][0]
+NODE_IP = next(a["address"] for a in node["status"]["addresses"] if a["type"] == "InternalIP")
+API = f"http://{NODE_IP}:30100/v1/chat/completions"
+
+
+def pods(component_type):
+    """(name, IP) of the running pods of one component type, sorted by name."""
+    items = kubectl_json("get", "pods", "-n", NAMESPACE, "-l",
+                         f"nvidia.com/dynamo-graph-deployment-name={DEPLOYMENT},nvidia.com/dynamo-component-type={component_type}")["items"]
+    return sorted((p["metadata"]["name"], p["status"]["podIP"]) for p in items
+                  if p["status"].get("phase") == "Running" and p["status"].get("podIP")
+                  and not p["metadata"].get("deletionTimestamp"))
+
+
+def metrics_text(url):
+    with urllib.request.urlopen(url, timeout=5) as response:
+        return response.read().decode()
+
+
+def metric_sum(text, name, *must_contain):
+    """Sum of all series of a metric whose line contains every string in must_contain."""
+    total = 0.0
+    for line in text.splitlines():
+        if line.startswith(name + "{") and all(s in line for s in must_contain):
+            total += float(line.rsplit(" ", 1)[1])
+    return total
+
+
+def requests_served(pod_ip):
+    return metric_sum(metrics_text(f"http://{pod_ip}:9090/metrics"), "dynamo_component_requests_total", 'dynamo_endpoint="generate"')
+
+
+def which_worker(workers, before):
+    """Compare the workers' request counters with `before` to find who served the last request."""
+    for _ in range(10):
+        for i, (name, ip) in enumerate(workers):
+            if requests_served(ip) > before[name]:
+                return f"worker-{i + 1}"
+        time.sleep(0.1)
+    return "?"
+
+
+def ask(document, question):
+    """Send one request; return (prompt tokens, cached tokens, milliseconds)."""
+    body = {"model": MODEL, "max_tokens": 1, "temperature": 0,
+            "messages": [{"role": "system", "content": document}, {"role": "user", "content": question}]}
+    request = urllib.request.Request(API, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    start = time.perf_counter()
+    with urllib.request.urlopen(request, timeout=60) as response:
+        answer = json.load(response)
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    usage = answer.get("usage") or {}
+    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+    return usage.get("prompt_tokens", 0), cached, elapsed_ms
+
+
+TOPICS = {"A": "warehouse robots", "B": "solar farm maintenance", "C": "hospital night shifts"}
+QUESTIONS = ["Which team signs off rule 3?", "What check does rule 10 need?",
+             "Summarize rule 42.", "How many rules are there?"]
+
+
+def make_document(name, run_id):
+    topic = TOPICS[name]
+    lines = [f"Handbook {name}-{run_id}: operating rules for {topic}."]
+    lines += [f"Rule {i}: for {topic}, procedure {i} needs check {i * 7 % 13} and sign-off by team {i % 5}."
+              for i in range(1, 101)]
+    return "\n".join(lines)
+
+
+def run_experiment():
+    run_id = uuid.uuid4().hex[:8]                     # new documents every run
+    documents = {name: make_document(name, run_id) for name in TOPICS}
+    workers = pods("worker")
+    print("Workers: " + ", ".join(f"worker-{i + 1} = {name}" for i, (name, _) in enumerate(workers)))
+    print()
+    print(f"{'#':>2}  {'doc':<4}{'question':<32}{'served by':<11}{'prompt':>7}{'cached':>8}{'time':>9}")
+    results = []
+    for question in QUESTIONS:
+        for name in TOPICS:                           # interleave the documents: A, B, C, A, B, C, ...
+            before = {w: requests_served(ip) for w, ip in workers}
+            prompt, cached, ms = ask(documents[name], question)
+            served = which_worker(workers, before)
+            hit = cached >= prompt / 2
+            results.append((served, ms, hit))
+            print(f"{len(results):>2}  {name:<4}{question:<32}{served:<11}{prompt:>7}{cached:>8}{ms:>7.0f}ms  "
+                  + ("✅ cache hit" if hit else "❌ miss"))
+    misses = [ms for _, ms, hit in results if not hit]
+    hits = [ms for _, ms, hit in results if hit]
+    print()
+    print(f"Misses: {len(misses)} of {len(results)} requests had to process their whole document")
+    if hits and misses:
+        print(f"Average time: miss {sum(misses) / len(misses):.0f} ms, hit {sum(hits) / len(hits):.0f} ms")
+
+
+print(f"✅ Helpers ready. Workers: {[name for name, _ in pods('worker')]}")
 ```
 
-**Note on Measuring Cache Benefits**:
-With Qwen 1.5B (small, fast model) and short prompts (~3-4 tokens shared prefix), cache benefits are **not visible in wall-clock time**. Here's why:
+### Step 2: The Same Document Twice
 
-- **TTFT savings**: Caching 3-4 tokens saves ~2-5ms of prefill time
-- **Total request time**: ~300-350ms (includes TTFT + generation + network + JSON processing)
-- **Cache benefit**: <2% of total time (masked by generation and latency)
+Ask two different questions about the same new document. The first request computes the whole prompt. The second one starts with the same ~2,400 tokens, so the worker that served the first request can reuse almost all of them: look at `cached` and at the time.
 
-**When cache benefits ARE visible:**
-- **Larger models** (7B+, 70B+): Prefill is much more expensive, cache savings are measurable
-- **Longer shared prefixes**: System prompts (20-50+ tokens), document contexts (100s of tokens)
-- **High concurrency**: Routing efficiency and memory savings matter at scale
-- **Specialized tools**: Benchmarking tools like AI-Perf can isolate TTFT from total time
+`cached` is always a multiple of 16 (whole blocks), and stops at the last full block before the prompt differs (the question).
 
-For this workshop with 2 GPUs and a 1.5B model, KV-aware routing is **working correctly** (NATS connected, router in KV mode, cache enabled), but timing improvements are too small to measure with `curl`.
-
-### Step 2: Visualize KV-Aware Routing in Action
-
-This script sends requests and shows the frontend's routing decisions, including which worker handles each request and how many cached blocks are reused.
-
-```bash
-export NAMESPACE=${NAMESPACE:-dynamo}
-export NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
-
-# Get frontend pod name
-FRONTEND=$(kubectl get pods -n $NAMESPACE -l nvidia.com/dynamo-component=Frontend -o jsonpath='{.items[0].metadata.name}')
-
-echo "╔════════════════════════════════════════════════════════════════╗"
-echo "║         KV-Aware Routing Visualization                        ║"
-echo "╚════════════════════════════════════════════════════════════════╝"
-echo ""
-echo "Frontend: $FRONTEND"
-echo ""
-
-# Function to show latest routing decision from logs
-show_routing() {
-  echo "   [ROUTING] $(kubectl logs -n $NAMESPACE $FRONTEND --tail=20 | grep 'Selected worker' | tail -1 | sed 's/.*worker_id=/Worker: /; s/ dp_rank.*cached blocks:/ | Cached blocks:/; s/,.*//; s/ tree.*//')"
-}
-
-echo "════════════════════════════════════════════════════════════════"
-echo "Sending Test Requests"
-echo "════════════════════════════════════════════════════════════════"
-echo ""
-
-# Request 1 - Physics prefix
-echo "📤 Request 1: Physics tutor + 'What is gravity?'"
-curl -s http://$NODE_IP:30200/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "Qwen/Qwen2.5-1.5B-Instruct",
-    "messages": [
-      {"role": "system", "content": "You are a physics tutor."},
-      {"role": "user", "content": "What is gravity?"}
-    ],
-    "max_tokens": 20
-  }' | jq -r '.choices[0].message.content | .[0:50]'
-
-sleep 1
-show_routing
-echo ""
-
-# Request 2 - Same physics prefix
-echo "📤 Request 2: Physics tutor + 'What is velocity?' (SAME PREFIX)"
-curl -s http://$NODE_IP:30200/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "Qwen/Qwen2.5-1.5B-Instruct",
-    "messages": [
-      {"role": "system", "content": "You are a physics tutor."},
-      {"role": "user", "content": "What is velocity?"}
-    ],
-    "max_tokens": 20
-  }' | jq -r '.choices[0].message.content | .[0:50]'
-
-sleep 1
-show_routing
-echo ""
-
-# Request 3 - Different prefix
-echo "📤 Request 3: Math tutor + 'What is algebra?' (DIFFERENT PREFIX)"
-curl -s http://$NODE_IP:30200/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "Qwen/Qwen2.5-1.5B-Instruct",
-    "messages": [
-      {"role": "system", "content": "You are a math tutor."},
-      {"role": "user", "content": "What is algebra?"}
-    ],
-    "max_tokens": 20
-  }' | jq -r '.choices[0].message.content | .[0:50]'
-
-sleep 1
-show_routing
-echo ""
-
-# Request 4 - Back to physics
-echo "📤 Request 4: Physics tutor + 'Explain momentum' (BACK TO PHYSICS)"
-curl -s http://$NODE_IP:30200/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "Qwen/Qwen2.5-1.5B-Instruct",
-    "messages": [
-      {"role": "system", "content": "You are a physics tutor."},
-      {"role": "user", "content": "Explain momentum"}
-    ],
-    "max_tokens": 20
-  }' | jq -r '.choices[0].message.content | .[0:50]'
-
-sleep 1
-show_routing
-echo ""
-
-echo "════════════════════════════════════════════════════════════════"
-echo "✓ Check the [ROUTING] lines above:"
-echo "  - Requests 1, 2, and 4 (physics) should use the SAME Worker ID"
-echo "  - Request 3 (math) may use a DIFFERENT Worker ID"
-echo "  - 'Cached blocks' increases when router reuses cached prefixes"
-echo "════════════════════════════════════════════════════════════════"
+```python
+document = make_document("A", uuid.uuid4().hex[:8])
+workers = pods("worker")
+for question in ["What check does rule 5 need?", "Which team signs off rule 8?"]:
+    before = {w: requests_served(ip) for w, ip in workers}
+    prompt, cached, ms = ask(document, question)
+    print(f"{question:<32} served by {which_worker(workers, before)}:  prompt {prompt} tokens, "
+          f"cached {cached} ({100 * cached / prompt:.0f}%), {ms:.0f} ms")
 ```
 
-**Understanding the Output:**
+---
 
-You'll see `[ROUTING]` lines showing the routing decisions. Here's what you're likely to observe:
+## Section 4: KV-Aware Routing in Action
 
-```
-[ROUTING] Worker: 2575905244297037343 | Cached blocks: 1     ← Request 1 (physics)
-[ROUTING] Worker: 2575905244297037343 | Cached blocks: 1     ← Request 2 (physics - SAME WORKER)
-[ROUTING] Worker: 2575905244297037343 | Cached blocks: 1     ← Request 3 (math - SAME WORKER)
-[ROUTING] Worker: 2575905244297037343 | Cached blocks: 1     ← Request 4 (physics - SAME WORKER)
-```
+### Objectives
+- Run a controlled experiment: 3 documents × 4 questions, interleaved
+- Read the router's decisions and costs from its logs
+- See the KV events that keep the router's index up to date
 
-**What this shows:**
+### Step 1: The Experiment (KV Mode)
 
-1. **Consistent Worker ID** - All requests route to the same worker
-   - This is CORRECT behavior! With light load, the router efficiently uses one worker
-   - The worker has capacity, so the router doesn't need to distribute across both GPUs
-   - This is more efficient than round-robin routing
+The experiment sends 12 requests in this order: question 1 about documents A, B and C, then question 2 about A, B and C, and so on. All documents are new, so the first question about each one has to be a miss. What matters is what happens to the **follow-up questions**.
 
-2. **Cached blocks: 1** - Prefix caching is working
-   - `Cached blocks: 1` means the router found 1+ matching blocks in the cache tree
-   - With short system prompts (5-10 tokens), you see small cache block counts
-   - The fact it's consistently `1` and not `0` proves prefix caching is active
+**What to expect**
+- **3 misses out of 12**: only the first question about each document. Every follow-up goes to the worker that already has the document cached.
+- The first question about a new document can go to either worker: no worker has it cached and both are idle, so their costs are equal. Several documents may well end up on the same worker; that's fine.
+- Hits take a fraction of the time of misses.
 
-3. **Why not using both workers?**
-   - KV-aware routing is SMART: it prefers to use one worker when possible
-   - Only distributes across workers when load increases or if specific prefixes are pinned elsewhere
-   - This reduces communication overhead and maximizes cache efficiency
-
-**To see multi-worker distribution:**
-
-Send many concurrent requests or very long sequences to saturate one worker. Under load, you'll see:
-```
-[ROUTING] Worker: 2575905244297037343 | Cached blocks: 1     ← Worker 1 handling physics
-[ROUTING] Worker: 14409932740882684000 | Cached blocks: 0    ← Worker 2 taking overflow
+```python
+run_experiment()
 ```
 
-This proves KV-aware routing is working! The router intelligently tracks which worker has which prefixes cached and directs requests accordingly, maximizing cache reuse and GPU efficiency.
+### Step 2: The Router's View
 
-### Step 3: Load Testing to Observe Multi-Worker Distribution
+For each request, the frontend logs the worker it selected and the cost (`logit`), and when the request completes, how many of the prompt's blocks that worker already had (`overlap_blocks`). This cell pairs those two log lines per request and shows the last 12.
 
-⚠️ **IMPORTANT: Run these commands in a TERMINAL (not in the notebook). AI-Perf can be resource-intensive.**
+The router logs worker IDs as decimal numbers, while each worker labels its metrics with the same ID in hexadecimal; the cell uses that to show pod names.
 
-Run concurrent requests to see how the router distributes load across both workers when demand increases.
+**How to read the costs** (one block = 16 tokens; a document prompt is about 150 blocks):
+- **Miss**: nothing cached, so the prefill part is the whole prompt (~150 blocks) and the decode part is the blocks this request will hold (~150). Cost ≈ 300.
+- **Hit**: all but the last few blocks are cached (`cached blocks` ≈ 145-151), so the prefill part drops to a few blocks. Cost ≈ 150 + 2 ≈ 152. The cheaper worker wins.
 
-#### Prerequisites
+```python
+def router_decisions(last=12):
+    frontend = pods("frontend")[0][0]
+    logs = subprocess.run(["kubectl", "logs", frontend, "-n", NAMESPACE, "-c", "main", "--since=10m"],
+                          capture_output=True, text=True).stdout
+    logs = re.sub(r"\x1b\[[0-9;]*m", "", logs)
 
-1. Make sure your Lab 3 deployment is running:
+    pod_by_id = {}                                    # worker ID (decimal) -> pod name
+    for name, ip in pods("worker"):
+        match = re.search(r'worker_id="([0-9a-f]+)"', metrics_text(f"http://{ip}:9090/metrics"))
+        if match:
+            pod_by_id[int(match.group(1), 16)] = name
 
-```bash
-kubectl get pods -n dynamo -l nvidia.com/dynamo-graph-deployment-name=vllm-kv-demo
-# All pods should be Running (1/1)
+    uuid_pattern = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    selected, rows = {}, []
+    for line in logs.splitlines():
+        request_ids = set(re.findall(uuid_pattern, line))
+        if "Selected worker" in line:
+            worker_id = int(re.search(r"worker_id=(\d+)", line).group(1))
+            cost = float(re.search(r"logit=([\d.]+)", line).group(1))
+            for request_id in request_ids:
+                selected[request_id] = (line[11:23], worker_id, cost)
+        elif "route request completed" in line and "overlap_blocks=" in line:
+            overlap = int(re.search(r"overlap_blocks=(\d+)", line).group(1))
+            decision = next((selected[r] for r in request_ids if r in selected), None)
+            if decision:
+                clock, worker_id, cost = decision
+                rows.append((clock, pod_by_id.get(worker_id, str(worker_id)), cost, overlap))
+
+    if not rows:
+        print("No routing decisions found. Is the frontend in KV mode? (round-robin doesn't log costs)")
+    print(f"{'time (UTC)':<14}{'chosen worker pod':<52}{'cost':>8}{'cached blocks':>15}")
+    for clock, pod, cost, overlap in rows[-last:]:
+        print(f"{clock:<14}{pod:<52}{cost:>8.1f}{overlap:>15}")
+
+
+router_decisions()
 ```
 
-2. Verify the NodePort service is accessible:
+### Step 3: Under the Hood: KV Events
 
-```bash
-export NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
-curl -s http://$NODE_IP:30200/health || echo "Service not ready yet"
+The router's index is only as good as the events it receives. Both ends publish counters:
+- On each **worker**: `dynamo_component_kv_publisher_zmq_events_total`, the KV events its publisher accepted from vLLM (`stored` when blocks are added to the cache, `removed` when they are evicted).
+- On the **frontend**: `dynamo_component_kv_cache_events_applied`, the events the router applied to its index (`status="ok"` if they were valid), and `dynamo_component_router_kv_hit_rate`, a histogram of the predicted cache hit rate of each routing decision.
+
+Removed events stay at zero here: each worker's cache holds about 200,000 tokens, and these experiments have used only a few thousand, so nothing needs to be evicted yet.
+
+```python
+for i, (name, ip) in enumerate(pods("worker")):
+    text = metrics_text(f"http://{ip}:9090/metrics")
+    stored = metric_sum(text, "dynamo_component_kv_publisher_zmq_events_total", 'event_type="stored"', 'stage="accepted"')
+    removed = metric_sum(text, "dynamo_component_kv_publisher_zmq_events_total", 'event_type="removed"', 'stage="accepted"')
+    print(f"worker-{i + 1} ({name}): published {stored:.0f} 'stored' and {removed:.0f} 'removed' events")
+
+frontend_text = metrics_text(f"http://{NODE_IP}:30100/metrics")
+applied = metric_sum(frontend_text, "dynamo_component_kv_cache_events_applied", 'status="ok"')
+hit_rate_sum = metric_sum(frontend_text, "dynamo_component_router_kv_hit_rate_sum")
+hit_rate_count = metric_sum(frontend_text, "dynamo_component_router_kv_hit_rate_count")
+print(f"\nrouter: applied {applied:.0f} events to its index")
+if hit_rate_count:
+    print(f"router: {hit_rate_count:.0f} routing decisions, average predicted cache hit rate "
+          f"{100 * hit_rate_sum / hit_rate_count:.0f}%")
 ```
 
-#### Install AI-Perf
+---
 
-If not already installed, run in a terminal:
+## Section 5: Compare with Round-Robin
 
-```
-pip install -q aiperf
-```
+### Objectives
+- Switch the same deployment to round-robin routing
+- Repeat the experiment and compare
+- Switch back to KV routing
 
-#### Run Benchmarks in a Terminal
+### Step 1: Switch the Frontend to Round-Robin
 
-Copy and paste these commands into a terminal (not executable in notebook):
+The only change is the frontend's `DYN_ROUTER_MODE`. Generating a copy of the manifest with `sed` and showing the `diff` makes the change explicit, which is how you would review it in Git.
 
-```
-# Set up endpoint
-export NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
-export FRONTEND_URL="http://$NODE_IP:30200"
+When you apply it, the operator replaces **only the frontend pod** (about 15 seconds). The workers keep running, and so do their caches: notice that the workers' `AGE` doesn't change.
 
-# Low concurrency baseline (1 concurrent request, 100 total)
-aiperf profile \
-  --model Qwen/Qwen2.5-1.5B-Instruct \
-  --url $FRONTEND_URL \
-  --endpoint-type chat \
-  --streaming \
-  --concurrency 1 \
-  --request-count 100
-
-# High concurrency (4 concurrent requests, 200 total)
-# This is where you'll see multi-worker distribution!
-aiperf profile \
-  --model Qwen/Qwen2.5-1.5B-Instruct \
-  --url $FRONTEND_URL \
-  --endpoint-type chat \
-  --streaming \
-  --concurrency 4 \
-  --request-count 200
-
-# Sustained request rate (10 requests/sec, 200 total)
-aiperf profile \
-  --model Qwen/Qwen2.5-1.5B-Instruct \
-  --url $FRONTEND_URL \
-  --endpoint-type chat \
-  --streaming \
-  --request-rate 10 \
-  --request-count 200
-```
-
-#### What to Observe
-
+The cell waits until the old frontend pod is completely gone, not just until the new one is ready. A pod that is shutting down stops accepting connections, but for a few seconds Kubernetes can still route a new request to it, and that request fails with `Connection refused`. (Production frontends avoid this with a short delay before shutdown, a *preStop hook*.)
 
 ```bash
 export NAMESPACE=${NAMESPACE:-dynamo}
-kubectl logs -n $NAMESPACE -l nvidia.com/dynamo-component=Frontend --tail=50 | grep "scheduler"
+NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+
+sed 's/value: kv$/value: round-robin/' artifacts/vllm-agg-router.yaml > artifacts/vllm-agg-router-roundrobin.yaml
+echo "=== The only difference between the two manifests ==="
+diff artifacts/vllm-agg-router.yaml artifacts/vllm-agg-router-roundrobin.yaml
+echo ""
+
+OLD_FRONTEND=$(kubectl get pods -n $NAMESPACE -o name \
+    -l nvidia.com/dynamo-graph-deployment-name=vllm-agg-router,nvidia.com/dynamo-component-type=frontend)
+kubectl apply -f artifacts/vllm-agg-router-roundrobin.yaml -n $NAMESPACE
+sleep 5                                    # give the operator a moment to update the frontend's Deployment
+kubectl rollout status deployment/vllm-agg-router-frontend -n $NAMESPACE --timeout=180s
+kubectl wait --for=delete $OLD_FRONTEND -n $NAMESPACE --timeout=120s   # until the old frontend is gone
+for i in $(seq 1 30); do                   # wait until the new frontend has found the workers
+    curl -sf -m 5 http://$NODE_IP:30100/v1/models | grep -q Nemotron && break
+    sleep 2
+done
+
+echo ""
+kubectl get pods -n $NAMESPACE -l nvidia.com/dynamo-graph-deployment-name=vllm-agg-router -L nvidia.com/dynamo-component-type
+MODE=$(kubectl get deployment vllm-agg-router-frontend -n $NAMESPACE -o jsonpath='{.spec.template.spec.containers[?(@.name=="main")].env[?(@.name=="DYN_ROUTER_MODE")].value}')
+echo ""
+echo "✅ Frontend router mode: $MODE"
 ```
 
-Look for lines showing:
-- `Formula for worker_id=... with 1 cached blocks: 1.438` (cache hit - lower score)
-- `Formula for worker_id=... with 0 cached blocks: 2.438` (cache miss - higher score)
-- `Selected worker: worker_id=... cached blocks: 1` (router chose worker with cache)
+### Step 2: Run the Same Experiment
 
-The router prefers workers with lower "logit" scores, and cached blocks reduce the score, so workers with cached prefixes get selected!
+Before you run it, predict how many misses you'll get. Round-robin alternates between the workers: request 1 to one worker, request 2 to the other, and so on. Follow documents A, B and C through the table.
 
-#### Troubleshooting
+```python
+run_experiment()
+```
 
-- **Connection refused error**: Ensure Lab 3 deployment is running and service is created (Section 4 Step 2)
-- **Timeout errors**: Model may still be loading, wait 30 seconds and retry
-- **High error rate**: Check pod logs for issues: `kubectl logs -n dynamo -l nvidia.com/dynamo-component=Frontend`
+**What happened?** With round-robin, the second question about each document went to the *other* worker, which had never seen it: 6 misses instead of 3. After that, both workers had every document, so questions 3 and 4 hit by luck. In this tiny experiment that's 3 extra recomputations. With more workers and more documents it gets worse: with 8 workers, a document could be recomputed up to 8 times, and every worker's memory would fill up with the same copies.
+
+### Step 3: Switch Back to KV Routing
+
+```bash
+export NAMESPACE=${NAMESPACE:-dynamo}
+NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+
+OLD_FRONTEND=$(kubectl get pods -n $NAMESPACE -o name \
+    -l nvidia.com/dynamo-graph-deployment-name=vllm-agg-router,nvidia.com/dynamo-component-type=frontend)
+kubectl apply -f artifacts/vllm-agg-router.yaml -n $NAMESPACE
+sleep 5
+kubectl rollout status deployment/vllm-agg-router-frontend -n $NAMESPACE --timeout=180s
+kubectl wait --for=delete $OLD_FRONTEND -n $NAMESPACE --timeout=120s
+for i in $(seq 1 30); do
+    curl -sf -m 5 http://$NODE_IP:30100/v1/models | grep -q Nemotron && break
+    sleep 2
+done
+MODE=$(kubectl get deployment vllm-agg-router-frontend -n $NAMESPACE -o jsonpath='{.spec.template.spec.containers[?(@.name=="main")].env[?(@.name=="DYN_ROUTER_MODE")].value}')
+echo "✅ Frontend router mode: $MODE"
+```
+
+---
+
+## Section 6: KV Routing Under Load
+
+### Objectives
+- Watch the router in Grafana during a document Q&A load test
+- Understand why the benefit under load depends on the workload
+
+### Step 1: Run the Shared-Prefix Benchmark
+
+AIPerf's `prefix` mode simulates document Q&A: it creates 199 different "documents" of 2,000 tokens, and every request is one randomly chosen document plus a new 100-token question. 800 requests, 8 at a time, take about 5 minutes.
+
+In a JupyterLab terminal:
+
+```
+cd ~/dynamo-grove-brev && resources/run-benchmark.sh prefix
+```
+
+While it runs, open the **Dynamo Dashboard** in Grafana (Lab 2) and look at:
+- **Frontend → Cached Tokens**: tokens per request that came from the cache. With 2,000-token documents, a hit shows up as roughly 2,000.
+- **KV Routing → KV Hit Rate Distribution**: the router's predicted hit rate for each decision.
+- **KV Routing → Per-Worker Active Requests (Total)** and **Per-Worker Active Decode Blocks**: how evenly the router spreads the load over the two workers.
+- **Workers → Worker Request Breakdown Per Worker**: both workers should handle a similar number of requests.
+
+### Step 2 (Optional): Repeat the Benchmark with Round-Robin
+
+1. Run Section 5, Step 1 (switch to round-robin).
+2. In the terminal: `resources/run-benchmark.sh prefix` (every run uses new documents, so the first run's cache doesn't help the second).
+3. Run Section 5, Step 3 (switch back to KV routing).
+
+### Step 3: Compare the Benchmark Runs
+
+This is the comparison cell from Lab 1. It now also shows your Lab 3 runs, labeled with their deployment and router mode. If you'd like an aggregated-versus-disaggregated comparison too, run `resources/run-benchmark.sh baseline` and `high` against this deployment first.
+
+```python
+import glob
+import os
+
+latest = {}
+pattern = os.path.expanduser("~/dynamo-grove-brev/artifacts/benchmarks/*/profile_export_aiperf.json")
+for summary_file in sorted(glob.glob(pattern)):
+    run_dir = os.path.dirname(summary_file)
+    info_file = os.path.join(run_dir, "run-info.json")
+    info = json.load(open(info_file)) if os.path.exists(info_file) else {}
+    mode = info.get("mode", os.path.basename(run_dir).split("-")[0])
+    key = (info.get("deployment", "?"), info.get("router_mode", "?"), mode)
+    latest[key] = (info.get("started", ""), json.load(open(summary_file)))
+
+if not latest:
+    print("No benchmark results yet: run resources/run-benchmark.sh in a terminal first.")
+else:
+    print(f"{'deployment':<17}{'router':<13}{'run':<10}{'TTFT avg':>10}{'TTFT p90':>10}{'ITL avg':>9}"
+          f"{'latency avg':>13}{'output tok/s':>14}{'req/s':>7}")
+    for (deployment, router, mode), (started, r) in sorted(latest.items(), key=lambda item: item[1][0]):
+        print(f"{deployment:<17}{router:<13}{mode:<10}"
+              f"{r['time_to_first_token']['avg']:>8.1f}ms{r['time_to_first_token']['p90']:>8.1f}ms"
+              f"{r['inter_token_latency']['avg']:>7.2f}ms{r['request_latency']['avg']:>11.0f}ms"
+              f"{r['output_token_throughput']['avg']:>14.0f}{r['request_throughput']['avg']:>7.2f}")
+```
+
+### Why the Difference Is Small Under Load Here
+
+When we tested this lab, the `prefix` benchmark gave almost the same average TTFT with both routers: 177-188 ms with KV routing and 179-189 ms with round-robin, over two runs each. KV routing served 37-40% of all prompt tokens from cache, and round-robin 35%. Why so close, when the experiment in Section 4 showed twice as many misses with round-robin, and a miss took about 6 times as long as a hit?
+
+1. **The router balances load on purpose.** With 8 requests in flight, the workers are rarely equally busy. One extra running request on the cache-hot worker adds about 130 blocks to its decode cost (a 2,100-token request), which outweighs the ~125-block saving of the cache hit. The router then picks the colder worker. That is the cost formula working as designed: it trades some cache hits for balanced load and steadier inter-token latency. In our test, the two workers served 2,012 and 2,014 requests.
+2. **Only two workers.** Round-robin picks the worker that has the document cached half of the time just by chance. With 8 workers it would be 1 time in 8.
+3. **The documents don't fit in the cache.** Each worker can cache about 200,000 tokens. The benchmark's 199 documents add up to about 400,000 tokens, plus every request's question and answer. Even if the router kept each document on only one worker, both caches would overflow, so with either router the workers keep evicting documents before their next question arrives. And with 800 requests, each document is asked about only 4 times on average: about a quarter of all requests are first questions, which always miss.
+4. **What's left is smaller than the noise.** Under load, a hit took about 60 ms and a miss about 230 ms (the benchmark's minimum and median TTFT). A few extra percent of cached tokens therefore saves less than 10 ms on average, less than the difference between two runs with the same router (177 and 188 ms).
+
+KV-aware routing pays off most with many workers, long shared prefixes (system prompts, documents, multi-turn chat, agents) and large models, whose misses are expensive: a 70-billion-parameter model needs about 9 times as much computation as this 8-billion-parameter one for the same miss. It also helps most when the shared prefixes fit in the workers' combined cache but not in each worker's own: then KV routing can keep each prefix on one worker, while round-robin makes every worker cache every prefix. **Always A/B-test with your own traffic**, as you did here. The balance between cache reuse and load is tunable with the router's policy parameters (`overlap_score_credit`, `prefill_load_scale`, `router_temperature`); see Dynamo's [router configuration and tuning guide](https://github.com/ai-dynamo/dynamo/blob/v1.7.1/docs/fern/pages/developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md).
 
 ---
 
 ## Summary
 
-You've deployed KV-aware routing with data-parallel workers, where the router intelligently directs requests to workers based on their cached data.
+### What You Learned
+- ✅ Prefix caching reuses the KV cache of an identical prompt beginning, in whole 16-token blocks, and the API reports it as `cached_tokens`
+- ✅ With several workers, the routing decision determines whether the cache gets used
+- ✅ Workers publish KV events; the router keeps a global prefix index and picks the worker with the lowest cost (prefill blocks still to compute + decode blocks held)
+- ✅ In Dynamo 1.7 this needs no NATS: events travel over the event plane, and discovery uses Kubernetes
+- ✅ Changing the router mode restarts only the frontend; the workers and their caches keep running
+- ✅ Controlled experiments show the mechanism; load tests show the trade-offs. Measure both
 
-**What you learned:**
-- NATS coordinates cache state across workers (events published/subscribed)
-- Router tracks which workers have cached which prefixes
-- Requests with similar prefixes get routed to the same worker for cache reuse
-- Scales horizontally—add more workers for more traffic
-- Works on single nodes with multiple GPUs or across multi-node clusters
+### Choosing a Serving Setup
 
-**Key architectural choice:**
-- Use **disaggregated serving** (Lab 1) for predictable latency with separate prefill/decode
-- Use **KV-aware routing** (Lab 3) when you have high traffic with cache-friendly patterns (system prompts, document contexts)
-
-**Next steps:** Experiment with different worker counts, or monitor cache hit rates in Grafana.
-
----
-
-## Additional Resources
-
-### Core Documentation
-
-- **NVIDIA Dynamo Documentation**: https://docs.nvidia.com/dynamo/latest/
-- **Dynamo Deployment Guide**: https://docs.nvidia.com/dynamo/latest/kubernetes/deployment/
-- **Grove Operator Guide**: https://docs.nvidia.com/dynamo/latest/kubernetes/grove.html
-- **Dynamo v0.8.0 Release Notes**: https://github.com/ai-dynamo/dynamo/releases/tag/v0.8.0
-
-
-
-### Community Resources
-
-- **Dynamo GitHub**: https://github.com/ai-dynamo/dynamo
-- **NVIDIA Developer Forums**: https://forums.developer.nvidia.com/
+| Setup | Good fit when | In this workshop |
+|-------|---------------|------------------|
+| Aggregated workers + round-robin | Prompts rarely share a prefix | Lab 3, Section 5 |
+| Aggregated workers + **KV-aware router** | Many requests share long prefixes: system prompts, documents, multi-turn chats, agents | Lab 3 |
+| **Disaggregated** prefill and decode workers | Long prompts, strict latency targets at scale; size the prefill and decode pools separately | Lab 1 |
+| Disaggregated + KV-aware router | Both of the above: the router places prefill work where the cache is | Not covered |
+| + **Planner** (autoscaling) | Traffic changes over the day; scale prefill and decode workers to meet latency targets | Not covered |
 
 ---
 
-**Congratulations! You've completed Lab 3: KV-Aware Routing** 🎯
+## Troubleshooting
 
-You now understand how KV-aware routing works, how NATS coordinates cache state across workers, and how intelligent request placement can improve cache hit rates for workloads with repeated prompt patterns!
+| Symptom | Likely cause | What to do |
+|---------|--------------|------------|
+| Worker pods stuck in `Pending` | The Lab 1 pods still hold the GPUs | Run Section 1 again; `kubectl describe pod <pod> -n dynamo` shows the reason |
+| `/v1/models` is empty | Workers are still loading, or the NodePort service still points at `vllm-disagg` | Wait for Ready (Section 2, Step 2); re-run Section 2, Step 3 |
+| The experiment shows `?` as the worker | The request counters were not updated yet | Run the cell again |
+| More misses than expected in KV mode | Other traffic was running at the same time (for example a benchmark), so the router balanced load | Run the experiment while no benchmark is running |
+| `router_decisions()` finds nothing | The frontend is in round-robin mode (it doesn't log costs) or restarted more than 10 minutes ago | Switch back to KV mode (Section 5, Step 3) and run the experiment again |
+| `rollout status` times out | The new frontend pod can't start | `kubectl describe pod -n dynamo -l nvidia.com/dynamo-component-type=frontend` |
+
+---
+
+## Appendix: Cleanup
+
+When you're done with **all** labs:
+
+```
+# Remove the Lab 3 deployment and the NodePort service (frees both GPUs)
+kubectl delete dgd vllm-agg-router -n dynamo
+kubectl delete svc vllm-frontend-nodeport -n dynamo
+
+# Remove the Dynamo platform and the namespace
+helm uninstall dynamo-platform -n dynamo
+kubectl delete namespace dynamo
+```
+
+**Congratulations, you've completed the workshop!** 🎉 You deployed disaggregated serving, monitored it with Prometheus and Grafana, and compared routing strategies with KV-aware routing.

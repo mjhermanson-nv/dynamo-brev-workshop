@@ -1,9 +1,15 @@
 #!/bin/bash
 # =============================================================================
-# Dynamo on Brev - Idempotent cluster setup
+# Dynamo on Brev - Idempotent cluster setup (NVIDIA Dynamo 1.7.1 workshop)
 #
 # Intended for Brev oncreate lifecycle (curl | bash), often as root.
 # Safe to re-run: each step checks before acting.
+#
+# What this prepares (the labs install Dynamo itself):
+#   - single-node microk8s with the NVIDIA GPU operator
+#   - kubectl, helm, k9s, uv
+#   - local-path storage, Prometheus + Grafana (with GPU metrics from DCGM)
+#   - a warm Hugging Face model cache and the Dynamo vLLM runtime image
 #
 # Idempotency / failure-hardening ideas adapted from woodgaines
 # (https://github.com/mjhermanson-nv/dynamo-grove-brev/pull/1).
@@ -93,9 +99,12 @@ if [ "$(id -u)" -eq 0 ] || [ "${USER:-}" = "root" ]; then
     export HOME="/home/$DETECTED_USER"
 fi
 
-export RELEASE_VERSION="${RELEASE_VERSION:-0.7.1}"
+export RELEASE_VERSION="${RELEASE_VERSION:-1.7.1}"
 export NAMESPACE="${NAMESPACE:-dynamo}"
 export CACHE_PATH="${CACHE_PATH:-/data/huggingface-cache}"
+# Model and runtime image used by the labs; pre-fetched at the end of setup.
+export WORKSHOP_MODEL="${WORKSHOP_MODEL:-nvidia/Llama-3.1-Nemotron-Nano-8B-v1}"
+export DYNAMO_RUNTIME_IMAGE="${DYNAMO_RUNTIME_IMAGE:-nvcr.io/nvidia/ai-dynamo/vllm-runtime:${RELEASE_VERSION}}"
 
 echo "☸️  Setting up Kubernetes with Dynamo..."
 echo "User: $USER  HOME: $HOME"
@@ -159,6 +168,54 @@ fi
 validate "dns addon enabled" "sudo microk8s status --addon dns 2>&1 | grep -q 'enabled'"
 validate "nvidia addon enabled" "sudo microk8s status --addon nvidia 2>&1 | grep -q 'enabled'"
 
+# GPU operator compatibility settings.
+# With the GPU operator bundled in the microk8s nvidia addon (v25.10) and the
+# 565.x host driver on Brev images, the default container-toolkit setup (CDI mode,
+# toolkit 1.18.0) crashes in libnvidia-sandboxutils, so the device plugin never
+# advertises nvidia.com/gpu and every GPU pod stays Pending. Legacy runtime mode
+# without CDI, on toolkit v1.18.2, works. The operator rolls the toolkit
+# DaemonSet when the ClusterPolicy changes; GPU readiness is checked in the final step.
+MK="sudo microk8s kubectl"
+echo -e "${YELLOW}  ▶ Waiting for the GPU operator ClusterPolicy...${NC}"
+CP_NAME=""
+for i in $(seq 1 60); do
+    CP_NAME=$($MK get clusterpolicy -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+    [ -n "$CP_NAME" ] && break
+    sleep 5
+done
+if [ -z "$CP_NAME" ]; then
+    echo -e "${RED}  ✗ No ClusterPolicy found; is the GPU operator installed? (sudo microk8s kubectl get pods -A | grep gpu)${NC}"
+    exit 1
+fi
+
+CP_CHANGED=0
+if [ "$($MK get clusterpolicy "$CP_NAME" -o jsonpath='{.spec.cdi.enabled}')" != "false" ]; then
+    run $MK patch clusterpolicy "$CP_NAME" --type merge -p '{"spec":{"cdi":{"enabled":false}}}'
+    CP_CHANGED=1
+fi
+if [ "$($MK get clusterpolicy "$CP_NAME" -o jsonpath='{.spec.toolkit.version}')" != "v1.18.2" ]; then
+    run $MK patch clusterpolicy "$CP_NAME" --type merge -p '{"spec":{"toolkit":{"version":"v1.18.2"}}}'
+    CP_CHANGED=1
+fi
+if [ "$($MK get clusterpolicy "$CP_NAME" -o jsonpath='{.spec.toolkit.env[?(@.name=="NVIDIA_CONTAINER_RUNTIME_MODE")].value}')" != "legacy" ]; then
+    if [ -n "$($MK get clusterpolicy "$CP_NAME" -o jsonpath='{.spec.toolkit.env}')" ]; then
+        run $MK patch clusterpolicy "$CP_NAME" --type json \
+            -p '[{"op":"add","path":"/spec/toolkit/env/-","value":{"name":"NVIDIA_CONTAINER_RUNTIME_MODE","value":"legacy"}}]'
+    else
+        run $MK patch clusterpolicy "$CP_NAME" --type json \
+            -p '[{"op":"add","path":"/spec/toolkit/env","value":[{"name":"NVIDIA_CONTAINER_RUNTIME_MODE","value":"legacy"}]}]'
+    fi
+    CP_CHANGED=1
+fi
+if [ "$CP_CHANGED" -eq 1 ]; then
+    # Restart the pods that cache a failed toolkit check so they re-validate promptly.
+    $MK delete pod -n gpu-operator-resources -l app=nvidia-operator-validator --wait=false 2>/dev/null || true
+    $MK delete pod -n gpu-operator-resources -l app=nvidia-device-plugin-daemonset --wait=false 2>/dev/null || true
+    echo -e "${GREEN}  ✓ GPU operator settings applied (rollout continues in the background)${NC}"
+else
+    skip "GPU operator settings already applied"
+fi
+
 # =============================================================================
 # Step 3: kubeconfig (always refresh so partial runs do not leave a stale file)
 # =============================================================================
@@ -207,18 +264,21 @@ fi
 step "Set Dynamo environment variables"
 
 for shell_config in "$HOME/.bashrc" "$HOME/.zshrc"; do
-    if [ -f "$shell_config" ] && ! grep -q "DYNAMO\|RELEASE_VERSION" "$shell_config"; then
-        cat >> "$shell_config" <<'DYNAMO_ENV'
+    [ -f "$shell_config" ] || continue
+    if grep -q '^export RELEASE_VERSION=' "$shell_config"; then
+        # Refresh the version so re-runs (or older images) pick up the current release.
+        sed -i "s/^export RELEASE_VERSION=.*/export RELEASE_VERSION=\"${RELEASE_VERSION}\"/" "$shell_config"
+        skip "Dynamo vars already in $(basename "$shell_config") (RELEASE_VERSION=${RELEASE_VERSION})"
+    else
+        cat >> "$shell_config" <<DYNAMO_ENV
 
 # NVIDIA Dynamo configuration
-export RELEASE_VERSION="0.7.1"
-export NAMESPACE="dynamo"
-export CACHE_PATH="/data/huggingface-cache"
+export RELEASE_VERSION="${RELEASE_VERSION}"
+export NAMESPACE="${NAMESPACE}"
+export CACHE_PATH="${CACHE_PATH}"
 DYNAMO_ENV
-        fix_owner "$shell_config"
-    else
-        [ -f "$shell_config" ] && skip "Dynamo vars already in $(basename "$shell_config")"
     fi
+    fix_owner "$shell_config"
 done
 
 validate "RELEASE_VERSION is set" '[ -n "$RELEASE_VERSION" ]'
@@ -420,10 +480,24 @@ while [ "$RETRY_COUNT" -lt "$MAX_RETRIES" ]; do
     fi
 done
 
+# GPU metrics: the GPU operator already runs the DCGM exporter. Ask it to create a
+# ServiceMonitor carrying the label this Prometheus selects (release=kube-prometheus-stack),
+# so Lab 2's dashboards can show GPU utilization and memory next to Dynamo metrics.
+if [ "$(kubectl get clusterpolicy "$CP_NAME" -o jsonpath='{.spec.dcgmExporter.serviceMonitor.enabled}')" = "true" ]; then
+    skip "DCGM exporter ServiceMonitor enabled"
+else
+    run kubectl patch clusterpolicy "$CP_NAME" --type merge \
+        -p '{"spec":{"dcgmExporter":{"serviceMonitor":{"enabled":true,"additionalLabels":{"release":"kube-prometheus-stack"}}}}}'
+fi
+
 # =============================================================================
-# Step 12: Grove dashboards via ConfigMaps (sidecar auto-loads them for Lab 2)
+# Step 12: Grafana dashboards via ConfigMaps (the Grafana sidecar auto-loads any
+# ConfigMap labeled grafana_dashboard=1). Lab 2 adds the Dynamo inference dashboards.
 # =============================================================================
 step "Provision Grafana dashboard ConfigMaps"
+
+# Dynamo 1.x no longer uses NATS or etcd; remove dashboards left by older versions.
+kubectl delete configmap grafana-dashboard-nats grafana-dashboard-etcd -n monitoring --ignore-not-found
 
 kubectl apply -n monitoring -f - <<'EOF'
 apiVersion: v1
@@ -507,106 +581,6 @@ data:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: grafana-dashboard-nats
-  labels:
-    grafana_dashboard: "1"
-data:
-  nats.json: |
-    {
-      "annotations": { "list": [] },
-      "panels": [
-        {
-          "type": "stat",
-          "title": "Connections",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [{ "expr": "nats_varz_connections", "refId": "A" }],
-          "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 }
-        },
-        {
-          "type": "stat",
-          "title": "In Msgs",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [{ "expr": "nats_varz_in_msgs", "refId": "A" }],
-          "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 }
-        },
-        {
-          "type": "stat",
-          "title": "Out Msgs",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [{ "expr": "nats_varz_out_msgs", "refId": "A" }],
-          "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 }
-        },
-        {
-          "type": "stat",
-          "title": "CPU (%)",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [{ "expr": "nats_varz_cpu", "refId": "A" }],
-          "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 }
-        },
-        {
-          "type": "timeseries",
-          "title": "Message Rate",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [
-            { "expr": "rate(nats_varz_in_msgs[5m])", "refId": "A" },
-            { "expr": "rate(nats_varz_out_msgs[5m])", "refId": "B" }
-          ],
-          "gridPos": { "h": 8, "w": 24, "x": 0, "y": 4 }
-        }
-      ],
-      "schemaVersion": 36,
-      "title": "NATS Overview",
-      "uid": "04a62f8c-0edb-4cbc-911d-4618788b3189",
-      "version": 2,
-      "refresh": "30s",
-      "timezone": "browser"
-    }
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: grafana-dashboard-etcd
-  labels:
-    grafana_dashboard: "1"
-data:
-  etcd.json: |
-    {
-      "annotations": { "list": [] },
-      "panels": [
-        {
-          "type": "stat",
-          "title": "Has Leader",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [{ "expr": "max(etcd_server_has_leader)", "refId": "A" }],
-          "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 }
-        },
-        {
-          "type": "stat",
-          "title": "DB Size (bytes)",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [{ "expr": "max(etcd_mvcc_db_total_size_in_bytes)", "refId": "A" }],
-          "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 }
-        },
-        {
-          "type": "timeseries",
-          "title": "Proposals Committed",
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "targets": [
-            { "expr": "rate(etcd_server_proposals_committed_total[5m])", "refId": "A" }
-          ],
-          "gridPos": { "h": 8, "w": 24, "x": 0, "y": 4 }
-        }
-      ],
-      "schemaVersion": 36,
-      "title": "etcd Overview",
-      "version": 1,
-      "refresh": "30s",
-      "timezone": "browser"
-    }
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
   name: grafana-dashboard-dynamo-operator
   labels:
     grafana_dashboard: "1"
@@ -619,7 +593,7 @@ data:
           "type": "text",
           "title": "Notes",
           "options": {
-            "content": "This dashboard uses controller-runtime metrics. If you have custom Dynamo metrics, update the queries accordingly.",
+            "content": "Health of the Dynamo Kubernetes operator (controller-runtime metrics). Data appears after Lab 1 installs the Dynamo platform.",
             "mode": "markdown"
           },
           "gridPos": { "h": 4, "w": 24, "x": 0, "y": 0 }
@@ -668,8 +642,7 @@ else
     echo -e "${YELLOW}  ⚠ Grafana deployment not ready within timeout; check: kubectl get pods -n monitoring${NC}"
 fi
 
-echo -e "${GREEN}  ✓ Grove dashboards ConfigMaps applied (sidecar loads them for Lab 2)${NC}"
-echo "    (NATS and etcd panels populate once Lab 3 installs those components)"
+echo -e "${GREEN}  ✓ Dashboard ConfigMaps applied (the Grafana sidecar loads them automatically)${NC}"
 
 # Final permission fix for any files created while running as root
 if [ "$(id -u)" -eq 0 ] && [ -d "$HOME/.kube" ]; then
@@ -679,7 +652,7 @@ fi
 # =============================================================================
 # Step 13: Grafana port-forward service (Brev app proxy expects host port 30080)
 # =============================================================================
-# The Brev apps.run.brev.nvidia.com proxy connects to the instance on port 30080.
+# The Brev secure-link proxy for the "grafana" port connects to the instance on port 30080.
 # microk8s kube-proxy iptables rules intercept NodePort traffic before it reaches
 # any user-space process, so Grafana's NodePort is set to 31080 above to free
 # port 30080. We then run a kubectl port-forward on 30080 that Pomerium can reach.
@@ -694,7 +667,107 @@ else
     run sudo systemctl enable --now grafana-portforward
 fi
 
-validate "Grafana reachable on port 30080" "curl -s -o /dev/null -w '%{http_code}' http://localhost:30080/api/health | grep -q 200"
+# The port-forward needs a few seconds after (re)start, so retry instead of checking once.
+echo -e "${YELLOW}  🔍 Validating: Grafana reachable on port 30080 (retrying up to 90s)${NC}"
+GRAFANA_OK=0
+for i in $(seq 1 18); do
+    if curl -s -o /dev/null -w '%{http_code}' http://localhost:30080/api/health 2>/dev/null | grep -q 200; then
+        GRAFANA_OK=1
+        break
+    fi
+    [ "$i" -eq 9 ] && sudo systemctl restart grafana-portforward
+    sleep 5
+done
+if [ "$GRAFANA_OK" -eq 1 ]; then
+    echo -e "${GREEN}  ✓ Validated${NC}"
+else
+    # Not fatal: Grafana is still reachable on NodePort 31080, and the labs do not depend on it.
+    echo -e "${YELLOW}  ⚠ Grafana not answering on port 30080 yet. Check: sudo systemctl status grafana-portforward${NC}"
+fi
+
+# =============================================================================
+# Step 14: Pre-warm the Dynamo runtime image and the model cache
+# =============================================================================
+# The labs run the Dynamo vLLM runtime image (several GB) and download the workshop
+# model from Hugging Face. Doing both now, while the instance is provisioning, saves
+# students several minutes in Lab 1. A Kubernetes Job pulls the image (so it lands in
+# the cluster's containerd cache) and downloads the model into the shared host cache.
+# Best effort: if anything fails here, Lab 1 performs the same download itself.
+step "Pre-warm Dynamo runtime image and model cache"
+
+MODEL_DIR="$CACHE_PATH/hub/models--$(echo "$WORKSHOP_MODEL" | sed 's#/#--#g')"
+if ls "$MODEL_DIR"/snapshots/*/config.json &>/dev/null && \
+   sudo microk8s ctr images ls -q 2>/dev/null | grep -qx "$DYNAMO_RUNTIME_IMAGE"; then   # microk8s ctr already uses the k8s.io namespace
+    skip "image and model already cached"
+else
+    kubectl delete job dynamo-prewarm -n default --ignore-not-found --wait=true >/dev/null 2>&1 || true
+    PREWARM_APPLIED=1
+    kubectl apply -f - <<PREWARM || PREWARM_APPLIED=0
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dynamo-prewarm
+  namespace: default
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+      - name: prewarm
+        image: ${DYNAMO_RUNTIME_IMAGE}
+        command: ["python3", "-c"]
+        args:
+        - |
+          from huggingface_hub import snapshot_download
+          path = snapshot_download("${WORKSHOP_MODEL}")
+          print("model cached at", path)
+        env:
+        - name: HF_HOME
+          value: ${CACHE_PATH}
+        volumeMounts:
+        - name: hf-cache
+          mountPath: ${CACHE_PATH}
+      volumes:
+      - name: hf-cache
+        hostPath:
+          path: ${CACHE_PATH}
+          type: DirectoryOrCreate
+PREWARM
+    echo -e "${YELLOW}  ▶ Waiting for the pre-warm Job (image pull + model download, up to 20 min)...${NC}"
+    if [ "$PREWARM_APPLIED" -eq 1 ] && kubectl wait --for=condition=complete job/dynamo-prewarm -n default --timeout=20m; then
+        kubectl logs job/dynamo-prewarm -n default --tail=1 2>/dev/null || true
+        echo -e "${GREEN}  ✓ Runtime image and model cached${NC}"
+    else
+        echo -e "${YELLOW}  ⚠ Pre-warm did not finish; Lab 1 will download on demand. Check: kubectl describe job dynamo-prewarm -n default${NC}"
+    fi
+fi
+
+# =============================================================================
+# Step 15: Verify GPUs are schedulable
+# =============================================================================
+# Everything in the labs needs nvidia.com/gpu to be advertised by the device plugin.
+# The GPU operator settings from Step 2 have been rolling out in the background.
+step "Verify GPUs are schedulable"
+
+GPU_COUNT=0
+for i in $(seq 1 60); do
+    GPU_COUNT=$(kubectl get nodes -o jsonpath='{.items[0].status.allocatable.nvidia\.com/gpu}' 2>/dev/null || true)
+    GPU_COUNT=${GPU_COUNT:-0}
+    [ "$GPU_COUNT" -ge 1 ] 2>/dev/null && break
+    [ $((i % 6)) -eq 0 ] && echo -e "${YELLOW}  ⏳ No allocatable GPUs yet ($((i * 10))s); GPU operator pods:${NC}" && \
+        { kubectl get pods -n gpu-operator-resources --no-headers 2>/dev/null | awk '{print "     " $1, $3}' || true; }
+    sleep 10
+done
+if [ "$GPU_COUNT" -ge 1 ] 2>/dev/null; then
+    echo -e "${GREEN}  ✓ $GPU_COUNT GPU(s) allocatable on $(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')${NC}"
+else
+    echo -e "${RED}  ✗ No allocatable GPUs after 10 minutes. Inspect:${NC}"
+    echo "      kubectl get pods -n gpu-operator-resources"
+    echo "      kubectl logs -n gpu-operator-resources -l app=nvidia-operator-validator --all-containers --tail=20"
+    exit 1
+fi
 
 # =============================================================================
 # Summary
@@ -727,7 +800,7 @@ kubectl get storageclass || true
 
 echo ""
 echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
-echo -e "${GREEN}  ✅ Kubernetes ready for Dynamo!${NC}"
+echo -e "${GREEN}  ✅ Kubernetes ready for Dynamo ${RELEASE_VERSION}!${NC}"
 echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 echo ""
 echo "Kubeconfig: ~/.kube/config"
@@ -739,8 +812,11 @@ echo "  kubectl get storageclass"
 echo "  helm version"
 echo "  k9s"
 echo ""
+# Brev records the public hostname of every exposed port in this (root-only) file.
+GRAFANA_URL=$(sudo python3 -c 'import json; d = json.load(open("/etc/brev/environment-context.json")); print(next("https://" + p["fqdn"] + "/" for p in d["ports"] if p["destination_port"] == 30080))' 2>/dev/null || true)
+[ -z "$GRAFANA_URL" ] && GRAFANA_URL="https://grafana-$(hostname | sed 's/^brev-//').gobrev.dev/  (or use the 'grafana' link in the Brev console)"
 echo "Grafana:"
-echo "  Brev URL: https://grafana-\$(hostname | sed 's/brev-//').apps.run.brev.nvidia.com/"
+echo "  Brev URL: $GRAFANA_URL"
 if [ -n "${NODE_IP:-}" ]; then
     echo "  Direct:   http://${NODE_IP}:31080"
 else
@@ -751,12 +827,7 @@ echo "  Note: port 30080 is the Brev proxy target (port-forward service)"
 echo "        port 31080 is the raw NodePort for direct access"
 echo ""
 echo "Next steps:"
-echo "  1. NGC auth for Dynamo images:"
-echo "     helm registry login nvcr.io"
-echo "     Username: \$oauthtoken"
-echo "     Password: <NGC API key from https://ngc.nvidia.com/>"
-echo ""
-echo "  2. Start the guides:"
-echo "     jupyter lab"
-echo "     Then open: 01-dynamo-deployment-guide.ipynb"
+echo "  Open JupyterLab (the 'jupyter' link in the Brev console) and start with"
+echo "  01-dynamo-deployment-guide.ipynb. Dynamo ${RELEASE_VERSION} images and charts are public:"
+echo "  no NGC API key is needed."
 echo ""
