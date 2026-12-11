@@ -66,7 +66,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://localhost:30080/api/health # 200
 ## 📁 Repository Structure
 
 ```
-dynamo-grove-brev/
+dynamo-brev-workshop/
 ├── 01-dynamo-deployment-guide.md/.ipynb       # Lab 1: disaggregated serving
 ├── 02-monitoring-and-observability.md/.ipynb  # Lab 2: Prometheus, Grafana, alerts
 ├── 03-kv-aware-routing.md/.ipynb              # Lab 3: KV-aware routing
@@ -100,7 +100,7 @@ Each lab has a troubleshooting section for its own steps. For the environment it
 | Problem | What to check |
 |---------|---------------|
 | `kubectl` can't reach the cluster | `sudo microk8s status --wait-ready`. The setup script's output is in `~/.lifecycle-script-ls-*.log` |
-| Kubernetes reports 0 GPUs | `kubectl get pods -n gpu-operator-resources`: all pods should be Running or Completed. Re-running `bash ~/dynamo-grove-brev/oneshot.sh` as `ubuntu`, the way the launchable runs it (it's safe to run again), fixes most setup problems |
+| Kubernetes reports 0 GPUs | `kubectl get pods -n gpu-operator-resources`: all pods should be Running or Completed. Re-running `bash ~/dynamo-brev-workshop/oneshot.sh` as `ubuntu`, the way the launchable runs it (it's safe to run again), fixes most setup problems |
 | Grafana link doesn't open | `sudo systemctl restart grafana-portforward`, then `curl http://localhost:30080/api/health` |
 | JupyterLab is not reachable | Restart it from the Brev console |
 

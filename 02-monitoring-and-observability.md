@@ -743,7 +743,7 @@ The **Dynamo Dashboard** is organized in rows:
 Now give the dashboards something to show. In a JupyterLab terminal (**File → New → Terminal**), run the `sustained` benchmark:
 
 ```
-cd ~/dynamo-grove-brev && resources/run-benchmark.sh sustained
+cd ~/dynamo-brev-workshop && resources/run-benchmark.sh sustained
 ```
 
 It sends the same kind of load as Lab 1's `high` run (8 requests in flight, ~550-token prompts, 150-token answers), but keeps it up for **2 minutes**, which gives you time to watch. While it runs, look at these panels (data appears within 10-20 seconds):
@@ -933,7 +933,7 @@ kubectl get prometheusrules -n $NAMESPACE
 ### Step 2: Trigger It
 
 1. Run this cell: the rule should be `inactive` (or not loaded yet: Prometheus picks up new rules within about a minute).
-2. In your terminal, run `cd ~/dynamo-grove-brev && resources/run-benchmark.sh sustained` again.
+2. In your terminal, run `cd ~/dynamo-brev-workshop && resources/run-benchmark.sh sustained` again.
 3. While the benchmark runs, run this cell every 15-20 seconds and watch the state change to `pending`, then `firing`. When the benchmark stops, it returns to `inactive` after a minute or so.
 
 ```python

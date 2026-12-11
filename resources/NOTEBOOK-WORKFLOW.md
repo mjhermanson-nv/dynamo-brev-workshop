@@ -62,7 +62,7 @@ The YAML header at the top of each `.md` file holds the Jupytext settings. Keep 
 Run each changed lab top to bottom on a fresh instance. To run a whole notebook unattended from a terminal on the instance:
 
 ```bash
-cd ~/dynamo-grove-brev
+cd ~/dynamo-brev-workshop
 jupyter nbconvert --to notebook --execute --ExecutePreprocessor.timeout=1800 \
     --output-dir /tmp/executed 01-dynamo-deployment-guide.ipynb
 ```

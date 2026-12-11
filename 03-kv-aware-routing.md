@@ -688,7 +688,7 @@ The cell defines two more helpers, which use the ones from Section 3, Step 1:
 import base64
 import os
 
-IMAGES = os.path.expanduser("~/dynamo-grove-brev/resources/images")
+IMAGES = os.path.expanduser("~/dynamo-brev-workshop/resources/images")
 PICTURES = ["shapes", "sign", "chart"]
 PICTURE_QUESTIONS = ["What colors do you see?", "How many objects are there?", "Describe the background."]
 
@@ -843,7 +843,7 @@ AIPerf's `prefix` mode simulates document Q&A: it creates 199 different "documen
 In a JupyterLab terminal:
 
 ```
-cd ~/dynamo-grove-brev && resources/run-benchmark.sh prefix
+cd ~/dynamo-brev-workshop && resources/run-benchmark.sh prefix
 ```
 
 While it runs, open the **Dynamo Dashboard** in Grafana (Lab 2) and look at:
@@ -867,7 +867,7 @@ import glob
 import os
 
 latest = {}
-pattern = os.path.expanduser("~/dynamo-grove-brev/artifacts/benchmarks/*/profile_export_aiperf.json")
+pattern = os.path.expanduser("~/dynamo-brev-workshop/artifacts/benchmarks/*/profile_export_aiperf.json")
 for summary_file in sorted(glob.glob(pattern)):
     run_dir = os.path.dirname(summary_file)
     info_file = os.path.join(run_dir, "run-info.json")

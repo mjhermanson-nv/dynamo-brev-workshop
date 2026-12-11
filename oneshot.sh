@@ -12,7 +12,7 @@
 #   - a warm Hugging Face model cache and the Dynamo vLLM runtime image
 #
 # Idempotency / failure-hardening ideas adapted from woodgaines
-# (https://github.com/mjhermanson-nv/dynamo-grove-brev/pull/1).
+# (https://github.com/mjhermanson-nv/dynamo-brev-workshop/pull/1).
 # =============================================================================
 
 set -euo pipefail
@@ -108,6 +108,15 @@ export DYNAMO_RUNTIME_IMAGE="${DYNAMO_RUNTIME_IMAGE:-nvcr.io/nvidia/ai-dynamo/vl
 
 echo "☸️  Setting up Kubernetes with Dynamo..."
 echo "User: $USER  HOME: $HOME"
+
+# The workshop repo was renamed from dynamo-grove-brev to dynamo-brev-workshop (December 2026).
+# Brev clones the repo into a folder named after its URL, so a launchable that still uses the old
+# URL (GitHub redirects it) puts the repo in ~/dynamo-grove-brev, while the labs use
+# ~/dynamo-brev-workshop. Link the new name to the old folder so the labs work either way.
+if [ -d "$HOME/dynamo-grove-brev" ] && [ ! -e "$HOME/dynamo-brev-workshop" ]; then
+    run ln -s dynamo-grove-brev "$HOME/dynamo-brev-workshop"
+    if [ "$(id -u)" -eq 0 ]; then chown -h "$USER:$USER" "$HOME/dynamo-brev-workshop"; fi
+fi
 
 # =============================================================================
 # Step 1: microk8s

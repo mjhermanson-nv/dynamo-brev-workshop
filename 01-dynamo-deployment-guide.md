@@ -845,7 +845,7 @@ import struct
 
 from IPython.display import Image, display
 
-IMAGES = os.path.expanduser("~/dynamo-grove-brev/resources/images")
+IMAGES = os.path.expanduser("~/dynamo-brev-workshop/resources/images")
 
 
 def image_part(filename):
@@ -1130,7 +1130,7 @@ print(f"✅ AIPerf {version} installed" if result.returncode == 0 and version el
 2. Paste and run:
 
 ```
-cd ~/dynamo-grove-brev && resources/run-benchmark.sh baseline
+cd ~/dynamo-brev-workshop && resources/run-benchmark.sh baseline
 ```
 
 This sends 100 requests **one at a time** (concurrency 1), each with a ~550-token prompt and a 150-token answer, and takes about two minutes. The prompts are random text, so the model sometimes ends an answer before 150 tokens; AIPerf then prints an `OSL mismatch` warning (OSL = output sequence length). That's expected, and the results report the real lengths. With only one request in flight there's no queueing, so the numbers show the best-case latency of this deployment.
@@ -1144,7 +1144,7 @@ This sends 100 requests **one at a time** (concurrency 1), each with a ~550-toke
 In the same terminal:
 
 ```
-cd ~/dynamo-grove-brev && resources/run-benchmark.sh high
+cd ~/dynamo-brev-workshop && resources/run-benchmark.sh high
 ```
 
 This keeps **8 requests in flight** at all times (200 requests in total) and takes about 40 seconds. Before you look at the results, predict what happens to TTFT, ITL and total output throughput compared with the baseline.
@@ -1160,7 +1160,7 @@ import os
 
 # Keep the latest run for each (deployment, router mode, benchmark mode) combination.
 latest = {}
-pattern = os.path.expanduser("~/dynamo-grove-brev/artifacts/benchmarks/*/profile_export_aiperf.json")
+pattern = os.path.expanduser("~/dynamo-brev-workshop/artifacts/benchmarks/*/profile_export_aiperf.json")
 for summary_file in sorted(glob.glob(pattern)):
     run_dir = os.path.dirname(summary_file)
     info_file = os.path.join(run_dir, "run-info.json")
@@ -1222,7 +1222,7 @@ kubectl get events -n $NAMESPACE --field-selector type=Warning --sort-by=.lastTi
 | The first requests after startup take a second or more | vLLM compiles some GPU kernels the first time it sees a new request shape (the worker log says `Triton kernel JIT compilation during inference`) | Nothing: it happens once per shape, and later requests are fast |
 | An image request fails, or the model says it can't see an image | The workers were started without `--enable-multimodal`, or the image part is malformed | Check the worker `args` in `artifacts/vllm-disagg.yaml`; check that the data URL starts with `data:image/png;base64,` |
 | `reasoning_content` is missing | Thinking is off (the default), or the workers have no `--dyn-reasoning-parser` | Send `"chat_template_kwargs": {"enable_thinking": true}`; without a parser, the reasoning appears inside `content` |
-| `FileNotFoundError` for `~/.local/bin/uv` when installing `openai` or AIPerf | The instance setup didn't finish | In a terminal: `bash ~/dynamo-grove-brev/oneshot.sh` (safe to run again), then rerun the cell |
+| `FileNotFoundError` for `~/.local/bin/uv` when installing `openai` or AIPerf | The instance setup didn't finish | In a terminal: `bash ~/dynamo-brev-workshop/oneshot.sh` (safe to run again), then rerun the cell |
 | `No module named pip` | A cell or command tried to use `pip`: the notebook's environment was created with uv and has none | Use `~/.local/bin/uv pip install --python ~/.venv/bin/python <package>` |
 
 **Useful commands**

@@ -11,7 +11,7 @@
 #   resources/run-benchmark.sh sustained  # 8 requests at a time for 2 minutes        (Lab 2: watch it in Grafana)
 #   resources/run-benchmark.sh prefix     # document Q&A: many requests share long prefixes (Lab 3)
 #
-# Each run is saved in ~/dynamo-grove-brev/artifacts/benchmarks/<mode>-<timestamp>/ together with
+# Each run is saved in ~/dynamo-brev-workshop/artifacts/benchmarks/<mode>-<timestamp>/ together with
 # run-info.json, which records the deployment and router mode that were measured.
 
 set -euo pipefail

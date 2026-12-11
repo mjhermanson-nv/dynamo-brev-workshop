@@ -9,7 +9,7 @@ Commands you'll use throughout the labs. Run them in a JupyterLab terminal (**Fi
 | Dynamo frontend (OpenAI-compatible API) | `http://$NODE_IP:30100` (NodePort, created in Lab 1) |
 | Grafana | The Brev secure link for port 30080 (Lab 2 prints it), or `http://$NODE_IP:31080` from the instance |
 | Prometheus | Inside the cluster only: `http://$(kubectl get svc kube-prometheus-stack-prometheus -n monitoring -o jsonpath='{.spec.clusterIP}'):9090` |
-| Lab outputs (manifests, benchmark results) | `~/dynamo-grove-brev/artifacts/` |
+| Lab outputs (manifests, benchmark results) | `~/dynamo-brev-workshop/artifacts/` |
 
 ```bash
 # The node's IP address, used in most commands below
@@ -58,7 +58,7 @@ curl -s http://$POD_IP:9090/metrics | grep -E '^vllm:num_requests_(running|waiti
 ## Benchmarks
 
 ```bash
-cd ~/dynamo-grove-brev
+cd ~/dynamo-brev-workshop
 resources/run-benchmark.sh baseline   # 1 request at a time
 resources/run-benchmark.sh high       # 8 at a time
 resources/run-benchmark.sh rate       # 4 new requests per second
