@@ -609,6 +609,8 @@ The operator created a **ClusterIP** service for the frontend (`vllm-disagg-fron
 
 A Service finds its pods with a **label selector**: any pod with *all* of the listed labels receives traffic. Here we select pods whose role is `frontend` and that belong to the `vllm-disagg` deployment.
 
+Once the service exists, the cell waits until the frontend lists the model. The deployment turns Ready as soon as its worker pods pass their health checks, but the frontend discovers the workers through the Kubernetes API a few seconds later. Until then `/v1/models` is empty and chat requests fail.
+
 ```bash
 export NAMESPACE=${NAMESPACE:-dynamo}
 NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
@@ -638,10 +640,14 @@ echo "=== The service and the pod it found (its 'endpoint') ==="
 kubectl get svc vllm-frontend-nodeport -n $NAMESPACE
 kubectl get endpointslices -n $NAMESPACE -l kubernetes.io/service-name=vllm-frontend-nodeport
 
-sleep 2
-if curl -sf -m 5 http://$NODE_IP:30100/health > /dev/null; then
+# Wait until the frontend lists the model: it finds the workers a few seconds after they turn Ready
+for i in $(seq 1 60); do
+    curl -sf -m 5 http://$NODE_IP:30100/v1/models | grep -q Nemotron && break
+    sleep 2
+done
+if curl -sf -m 5 http://$NODE_IP:30100/v1/models | grep -q Nemotron; then
     echo ""
-    echo "✅ The model API is reachable at http://$NODE_IP:30100"
+    echo "✅ The model API is reachable at http://$NODE_IP:30100 and serves the model"
 else
     echo ""
     echo "⚠️  Not answering yet. Wait until the deployment is Ready (Step 3), then re-run this cell."
